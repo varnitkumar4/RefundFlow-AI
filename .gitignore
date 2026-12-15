@@ -1,0 +1,43 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# VIRA AI virtual environment
+vira_env/
+
+# Python virtual environment
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDE and editor
+.vscode/
+.idea/
+
+# Logs
+*.log
+logs/
+
+# ChromaDB local storage
+chroma_db/
+.chroma/
+
+# Local database and generated data
+data/generated/
+*.db
+*.sqlite3
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Coverage reports
+htmlcov/
+.coverage

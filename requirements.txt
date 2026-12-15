@@ -1,0 +1,28 @@
+# LLM and AI Framework
+langchain
+langchain-core
+langchain-groq
+langgraph
+
+# Frontend
+streamlit
+
+# Database
+psycopg[binary]
+sqlalchemy
+
+# RAG and Vector Database
+chromadb
+langchain-chroma
+
+# Environment Configuration
+python-dotenv
+pydantic
+
+# API and Webhook
+fastapi
+uvicorn
+
+# Testing
+pytest
+httpx
