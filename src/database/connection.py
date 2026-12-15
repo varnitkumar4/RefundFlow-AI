@@ -1,23 +1,23 @@
 
-import os
+from sqlalchemy import URL, create_engine, text
 
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, URL, text
+from src.config.settings import settings
+from src.utils.logger import get_logger
 
-# Load environment variables from the project root
-load_dotenv()
+logger = get_logger(__name__)
 
-# Read PostgreSQL configuration
+
+# Build database URL using centralized configuration
 database_url = URL.create(
     drivername="postgresql+psycopg",
-    username=os.getenv("POSTGRES_USER"),
-    password=os.getenv("POSTGRES_PASSWORD"),
-    host=os.getenv("POSTGRES_HOST"),
-    port=int(os.getenv("POSTGRES_PORT")),
-    database=os.getenv("POSTGRES_DB"),
+    username=settings.POSTGRES_USER,
+    password=settings.POSTGRES_PASSWORD,
+    host=settings.POSTGRES_HOST,
+    port=settings.POSTGRES_PORT,
+    database=settings.POSTGRES_DB,
 )
 
-# Create SQLAlchemy engine
+# Create reusable SQLAlchemy engine
 engine = create_engine(
     database_url,
     pool_pre_ping=True,
@@ -26,11 +26,12 @@ engine = create_engine(
 
 
 def test_connection():
-    """Check whether PostgreSQL is accessible."""
+    """Verify PostgreSQL connectivity."""
 
     try:
         with engine.connect() as connection:
             result = connection.execute(text("SELECT version()"))
+
             print("PostgreSQL connection successful!")
             print(result.scalar())
 
@@ -38,6 +39,20 @@ def test_connection():
         print("PostgreSQL connection failed!")
         print(error)
 
+
+def test_connection():
+    """Verify PostgreSQL connectivity."""
+
+    try:
+        with engine.connect() as connection:
+            result = connection.execute(text("SELECT version()"))
+
+            logger.info("PostgreSQL connection successful")
+            logger.info(result.scalar())
+
+    except Exception:
+        logger.exception("PostgreSQL connection failed")
+        raise
 
 if __name__ == "__main__":
     test_connection()
