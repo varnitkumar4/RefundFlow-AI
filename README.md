@@ -84,6 +84,20 @@ All five agents provide advisory analysis. They cannot independently approve ref
 8. **Reconciliation:** Route unknown payment outcomes and exhausted attempts to finance review.
 9. **Audit and notification:** Record workflow events and notify relevant users.
 
+## Application Screenshots
+
+### Customer Portal
+![VIRA AI Customer Portal](docs/images/customer-portal.png)
+
+### Human Reviewer Dashboard
+![VIRA AI Human Reviewer Dashboard](docs/images/human-reviewer-dashboard.png)
+
+### Finance & Reconciliation Dashboard
+![VIRA AI Finance Dashboard](docs/images/finance-reconciliation-dashboard.png)
+
+### Operations Dashboard
+![VIRA AI Operations Dashboard](docs/images/operations-dashboard.png)
+
 ## Technology Stack
 
 | Category | Technologies |
