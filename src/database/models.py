@@ -1,7 +1,18 @@
 
 from decimal import Decimal
 
-from sqlalchemy import ForeignKey, Numeric, String
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -89,6 +100,15 @@ class PaymentTransaction(Base):
 class RefundRequest(Base):
     __tablename__ = "refund_requests"
 
+    __table_args__ = (
+        Index(
+            "uq_active_refund_per_transaction",
+            "transaction_id",
+            unique=True,
+            postgresql_where=text("refund_status <> 'rejected'"),
+        ),
+    )
+
     refund_id: Mapped[int] = mapped_column(
         primary_key=True,
         index=True
@@ -119,6 +139,13 @@ class RefundRequest(Base):
         String(30),
         nullable=False,
         default="pending"
+    )
+
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128),
+        unique=True,
+        index=True,
+        nullable=True
     )
 
 
@@ -156,8 +183,21 @@ class HumanApproval(Base):
 
 
 
+
 class PaymentAttempt(Base):
     __tablename__ = "payment_attempts"
+
+    __table_args__ = (
+        CheckConstraint(
+            "attempt_number BETWEEN 1 AND 3",
+            name="check_payment_attempt_number"
+        ),
+        UniqueConstraint(
+            "refund_id",
+            "attempt_number",
+            name="uq_refund_attempt_number"
+        ),
+    )
 
     attempt_id: Mapped[int] = mapped_column(
         primary_key=True,
@@ -183,6 +223,7 @@ class PaymentAttempt(Base):
         String(500),
         nullable=True
     )
+
 
 
 
@@ -219,4 +260,440 @@ class AuditLog(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False
+    )
+
+
+class ReconciliationCase(Base):
+    __tablename__ = "reconciliation_cases"
+
+    __table_args__ = (
+        Index(
+            "uq_active_reconciliation_per_refund",
+            "refund_id",
+            unique=True,
+            postgresql_where=text(
+                "reconciliation_status NOT IN ('resolved', 'rejected')"
+            ),
+        ),
+    )
+
+    case_id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True
+    )
+
+    refund_id: Mapped[int] = mapped_column(
+        ForeignKey("refund_requests.refund_id"),
+        nullable=False,
+        index=True
+    )
+
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("orders.order_id"),
+        nullable=False,
+        index=True
+    )
+
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.customer_id"),
+        nullable=False,
+        index=True
+    )
+
+    reconciliation_reason: Mapped[str] = mapped_column(
+        String(60),
+        nullable=False
+    )
+
+    reconciliation_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="open"
+    )
+
+    assigned_reviewer_id: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True
+    )
+
+    gateway_reference: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True
+    )
+
+    investigation_notes: Mapped[str | None] = mapped_column(
+        String(2000),
+        nullable=True
+    )
+
+    verified_outcome: Mapped[str | None] = mapped_column(
+        String(40),
+        nullable=True
+    )
+
+    resolution_decision: Mapped[str | None] = mapped_column(
+        String(40),
+        nullable=True
+    )
+
+    resolved_by: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False
+    )
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    notification_id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True
+    )
+
+    refund_id: Mapped[int] = mapped_column(
+        ForeignKey("refund_requests.refund_id"),
+        nullable=False,
+        index=True
+    )
+
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.customer_id"),
+        nullable=False,
+        index=True
+    )
+
+    event_type: Mapped[str] = mapped_column(
+        String(80),
+        nullable=False,
+        index=True
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(
+        String(160),
+        unique=True,
+        nullable=False,
+        index=True
+    )
+
+    recipient: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False
+    )
+
+    subject: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False
+    )
+
+    message: Mapped[str] = mapped_column(
+        String(2000),
+        nullable=False
+    )
+
+    delivery_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="pending"
+    )
+
+    provider_reference: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True
+    )
+
+    failure_reason: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+
+class WorkflowThread(Base):
+    """Durable mapping between workflow thread_id and refund lifecycle metadata.
+
+    Stores non-sensitive correlation metadata only (never stores credentials,
+    tokens, DB sessions, provider instances, or serialized state payloads).
+    """
+
+    __tablename__ = "workflow_threads"
+
+    thread_id: Mapped[str] = mapped_column(
+        String(128),
+        primary_key=True,
+        index=True,
+    )
+
+    refund_id: Mapped[int | None] = mapped_column(
+        ForeignKey("refund_requests.refund_id", ondelete="CASCADE"),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+
+    customer_id: Mapped[int | None] = mapped_column(
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+
+    workflow_status: Mapped[str] = mapped_column(
+        String(60),
+        nullable=False,
+        default="pending",
+    )
+
+    routing_decision: Mapped[str | None] = mapped_column(
+        String(60),
+        nullable=True,
+    )
+
+    checkpoint_ref: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class APIRateLimit(Base):
+    """Shared fixed-window rate-limit counter table for multi-worker FastAPI deployments."""
+
+    __tablename__ = "api_rate_limits"
+
+    rate_key: Mapped[str] = mapped_column(
+        String(160),
+        primary_key=True,
+    )
+
+    window_start: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+
+    request_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class OpsMetricAggregate(Base):
+    """Cross-worker PostgreSQL metric aggregation store with low-cardinality labels only."""
+
+    __tablename__ = "ops_metric_aggregates"
+
+    metric_kind: Mapped[str] = mapped_column(
+        String(20),
+        primary_key=True,
+    )
+
+    metric_name: Mapped[str] = mapped_column(
+        String(120),
+        primary_key=True,
+    )
+
+    labels_key: Mapped[str] = mapped_column(
+        String(512),
+        primary_key=True,
+    )
+
+    labels_json: Mapped[str] = mapped_column(
+        String(512),
+        nullable=False,
+        default="[]",
+    )
+
+    counter_value: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+    )
+
+    hist_count: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+    )
+
+    hist_sum: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+    )
+
+    buckets_json: Mapped[str] = mapped_column(
+        String(1024),
+        nullable=False,
+        default="[]",
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+        index=True,
+    )
+
+
+class OperationalAlertRecord(Base):
+    """Durable cross-worker operational alerts enforcing DB-level dedup_key uniqueness."""
+
+    __tablename__ = "operational_alerts"
+
+    alert_id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True,
+    )
+
+    alert_type: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        index=True,
+    )
+
+    severity: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    dedup_key: Mapped[str] = mapped_column(
+        String(180),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+
+    component: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    summary: Mapped[str] = mapped_column(
+        String(500),
+        nullable=False,
+    )
+
+    refund_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        index=True,
+    )
+
+    case_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    occurrence_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True,
+    )
+
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    delivery_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="pending",
+        index=True,
+    )
+
+    delivery_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+    )
+
+    max_delivery_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+    )
+
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
+    claimed_by: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+    )
+
+    claimed_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    last_error: Mapped[str | None] = mapped_column(
+        String(300),
+        nullable=True,
     )

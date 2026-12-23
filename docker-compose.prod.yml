@@ -1,0 +1,123 @@
+# Production Docker Compose hardening overlay for RefundFlow AI (VIRA AI).
+# Usage (never commits secrets; supply via .env / external secret files mounted at /run/secrets):
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app config -q
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app up -d --build
+
+networks:
+  vira_internal:
+    driver: bridge
+    internal: true
+  vira_edge:
+    driver: bridge
+
+services:
+  postgres:
+    ports: !reset []
+    networks:
+      - vira_internal
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "1.0"
+    restart: unless-stopped
+
+  migrate:
+    networks:
+      - vira_internal
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+
+  api:
+    ports: !reset []
+    expose:
+      - "8000"
+    networks:
+      - vira_internal
+      - vira_edge
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=128m
+      - /app/logs:noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "1.0"
+    stop_grace_period: 30s
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      AUTH_MODE: oidc
+      WORKFLOW_CHECKPOINTER_BACKEND: postgres
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_BACKEND: postgres
+      EXPOSE_API_DOCS: "false"
+      LOG_FORMAT: json
+      REQUIRE_HTTPS_PROXY: "true"
+      TRUSTED_PROXY_IPS: 127.0.0.1,10.0.0.0/8,172.16.0.0/12
+      WEBHOOK_REQUIRE_TIMESTAMP: "true"
+
+  ui:
+    ports: !reset []
+    expose:
+      - "8501"
+    networks:
+      - vira_internal
+      - vira_edge
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=128m
+      - /app/logs:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    cpus: "0.75"
+    stop_grace_period: 15s
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+
+  nginx:
+    image: nginx:1.27-alpine
+    profiles: ["app"]
+    networks:
+      - vira_edge
+    ports:
+      - "80:80"
+      - "443:443"
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:noexec,nosuid,size=64m
+      - /var/run:noexec,nosuid,size=16m
+      - /var/log/nginx:noexec,nosuid,size=64m
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./deploy/nginx/nginx.local.conf:/etc/nginx/nginx.conf:ro
+      - ${VIRA_TLS_CERT_DIR:-./deploy/nginx/certs}:/etc/nginx/certs:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      ui:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: unless-stopped

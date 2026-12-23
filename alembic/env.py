@@ -18,6 +18,17 @@ if config.config_file_name is not None:
 # SQLAlchemy metadata for autogenerate
 target_metadata = Base.metadata
 
+# LangGraph PostgresSaver owns these tables independently of Alembic.
+_LANGGRAPH_CHECKPOINT_TABLES = frozenset(
+    {"checkpoints", "checkpoint_blobs", "checkpoint_writes", "checkpoint_migrations"}
+)
+
+
+def _include_object(obj, name, type_, reflected, compare_to):
+    if type_ == "table" and name in _LANGGRAPH_CHECKPOINT_TABLES:
+        return False
+    return True
+
 
 def run_migrations_offline():
     """Run migrations without creating a database connection."""
@@ -27,7 +38,8 @@ def run_migrations_offline():
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        compare_type=True
+        compare_type=True,
+        include_object=_include_object,
     )
 
     with context.begin_transaction():
@@ -41,7 +53,8 @@ def run_migrations_online():
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
-            compare_type=True
+            compare_type=True,
+            include_object=_include_object,
         )
 
         with context.begin_transaction():

@@ -29,8 +29,10 @@ logs/
 chroma_db/
 .chroma/
 
-# Local database and generated data
+# Local database, backups, and generated data
 data/generated/
+backups/
+*.dump
 *.db
 *.sqlite3
 

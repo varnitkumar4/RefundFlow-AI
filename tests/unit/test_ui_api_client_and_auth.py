@@ -1,0 +1,210 @@
+from decimal import Decimal
+import json
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from src.api.app import create_app
+from src.api.dependencies import AuthenticatedCaller, DevTokenAuthenticator
+from src.ui.api_client import ViraAPIClient, ViraAPIError
+from src.ui.auth import (
+    get_allowed_pages_for_role,
+    get_auth_token,
+    get_authenticated_caller,
+    has_page_access,
+    init_auth_state,
+    login_with_token,
+    logout,
+)
+
+
+def _mock_client(handler, *, token: str | None = "secret-dev-token") -> ViraAPIClient:
+    return ViraAPIClient(
+        base_url="http://api.local",
+        token=token,
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_api_client_headers_serialization_and_all_routes():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.headers.get("Authorization"), request.content))
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "healthy", "db_ok": True, "chroma_ok": True, "chroma_chunks": 31, "checkpointer_type": "InMemorySaver"})
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(200, json={"caller_id": "c1", "role": "customer", "customer_id": 5, "is_dev_auth": True})
+        if request.url.path == "/api/v1/refunds":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["refund_amount"] == "45.50"
+            return httpx.Response(202, json={"refund_id": 12, "workflow_status": "awaiting_human_approval"})
+        if request.url.path == "/api/v1/refunds/12/status":
+            return httpx.Response(200, json={"refund_id": 12, "refund_status": "pending_approval"})
+        if request.url.path == "/api/v1/refunds/12":
+            return httpx.Response(200, json={"refund_id": 12, "image_contents_verified": False})
+        if request.url.path == "/api/v1/refunds/12/evidence":
+            return httpx.Response(202, json={"refund_id": 12, "workflow_status": "awaiting_human_approval"})
+        if request.url.path == "/api/v1/reviews":
+            return httpx.Response(200, json={"items": [], "total": 0})
+        if request.url.path == "/api/v1/reviews/3":
+            return httpx.Response(200, json={"approval_id": 3})
+        if request.url.path == "/api/v1/reviews/3/claim":
+            return httpx.Response(200, json={"approval_id": 3, "claimed": True})
+        if request.url.path == "/api/v1/reviews/3/decision":
+            return httpx.Response(200, json={"approval_id": 3, "decision": "approved"})
+        if request.url.path == "/api/v1/reconciliation/cases":
+            return httpx.Response(200, json={"items": [], "total": 0})
+        if request.url.path == "/api/v1/reconciliation/cases/9":
+            return httpx.Response(200, json={"case": {"case_id": 9}, "audit_events": []})
+        if request.url.path.startswith("/api/v1/reconciliation/cases/9/"):
+            return httpx.Response(200, json={"case_id": 9, "execution_mode": "service_reentry"})
+        return httpx.Response(404, json={"error_code": "NOT_FOUND", "message": "Missing"})
+
+    client = _mock_client(handler, token="my-tok")
+    assert client.health()["status"] == "healthy"
+    assert client.get_current_identity()["role"] == "customer"
+    assert client.submit_refund({"order_id": 1, "transaction_id": 1, "refund_amount": Decimal("45.50"), "refund_reason": "Damaged"})["refund_id"] == 12
+    assert client.get_refund_status(12)["refund_status"] == "pending_approval"
+    assert client.get_refund_detail(12)["image_contents_verified"] is False
+    assert client.submit_evidence(12, {"submitted_evidence": {"has_photos": True}})["refund_id"] == 12
+    assert client.list_reviews()["total"] == 0
+    assert client.get_review_detail(3)["approval_id"] == 3
+    assert client.claim_review(3)["claimed"] is True
+    assert client.submit_review_decision(3, decision="approved", comments="OK")["decision"] == "approved"
+    assert client.list_reconciliation_cases()["total"] == 0
+    assert client.get_reconciliation_case(9)["case"]["case_id"] == 9
+    assert client.assign_reconciliation_case(9)["execution_mode"] == "service_reentry"
+    assert client.add_reconciliation_note(9, note="Checked")["execution_mode"] == "service_reentry"
+    assert client.verify_reconciliation_outcome(9, verified_outcome="unknown")["execution_mode"] == "service_reentry"
+    assert client.escalate_reconciliation_case(9, escalation_reason="Need bank trace")["execution_mode"] == "service_reentry"
+    assert client.resolve_reconciliation_case(9, decision="unknown_escalate")["execution_mode"] == "service_reentry"
+    assert all(auth_hdr == "Bearer my-tok" for _, _, auth_hdr, _ in seen)
+
+
+def test_api_client_error_timeout_and_invalid_json_handling():
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                401,
+                json={"error_code": "HTTP_401", "message": "Invalid authentication credentials", "details": []},
+            )
+        if request.url.path == "/api/v1/refunds/1/status":
+            return httpx.Response(409, json={"error_code": "IDEMPOTENCY_CONFLICT", "message": "Conflict"})
+        return httpx.Response(502, content=b"<html>Bad Gateway</html>", headers={"Content-Type": "text/html"})
+
+    client = _mock_client(err_handler, token="super-secret-tok")
+
+    with pytest.raises(ViraAPIError) as exc_401:
+        client.get_current_identity()
+    assert exc_401.value.is_auth_error is True
+    assert exc_401.value.is_unauthorized is True
+    assert "super-secret-tok" not in str(exc_401.value)
+
+    with pytest.raises(ViraAPIError) as exc_409:
+        client.get_refund_status(1)
+    assert exc_409.value.is_conflict is True
+    assert exc_409.value.error_code == "IDEMPOTENCY_CONFLICT"
+
+    with pytest.raises(ViraAPIError) as exc_html:
+        client.health()
+    assert exc_html.value.error_code == "INVALID_JSON_RESPONSE"
+
+    def timeout_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    timeout_client = _mock_client(timeout_handler)
+    with pytest.raises(ViraAPIError) as exc_to:
+        timeout_client.health()
+    assert exc_to.value.status_code == 504
+    assert exc_to.value.error_code == "REQUEST_TIMEOUT"
+
+
+def test_auth_me_endpoint_role_navigation_and_logout():
+    auth = DevTokenAuthenticator(
+        {
+            "t-cust": AuthenticatedCaller(caller_id="cust-1", role="customer", customer_id=7, is_dev_auth=True),
+            "t-rev": AuthenticatedCaller(caller_id="rev-1", role="human_reviewer", reviewer_id="alice_reviewer", is_dev_auth=True),
+            "t-fin": AuthenticatedCaller(caller_id="fin-1", role="finance_reviewer", reviewer_id="fin_alice", is_dev_auth=True),
+            "t-adm": AuthenticatedCaller(caller_id="adm-1", role="admin", is_dev_auth=True),
+        }
+    )
+    app = create_app(
+        workflow=object(),
+        auto_index_policies=False,
+        authenticator=auth,
+        db_health_check_fn=lambda _db=None: True,
+        chroma_health_check_fn=lambda: (True, 5),
+    )
+
+    with TestClient(app) as tc:
+        assert tc.get("/api/v1/auth/me").status_code == 401
+        r_cust = tc.get("/api/v1/auth/me", headers={"Authorization": "Bearer t-cust"})
+        assert r_cust.status_code == 200
+        assert r_cust.json()["role"] == "customer"
+        assert "t-cust" not in r_cust.text
+
+        # Test UI auth helpers backed by TestClient transport
+        state: dict = {}
+        init_auth_state(state)
+
+        class _TestClientAdapter(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                resp = tc.request(
+                    request.method,
+                    request.url.raw_path.decode("ascii"),
+                    headers=dict(request.headers),
+                    content=request.content,
+                )
+                return httpx.Response(resp.status_code, headers=resp.headers, content=resp.content)
+
+        ui_client = ViraAPIClient(base_url="http://testserver", transport=_TestClientAdapter())
+
+        # Empty / invalid token fails closed
+        with pytest.raises(ValueError):
+            login_with_token(api_client=ui_client, token="   ", session_state=state)
+        with pytest.raises(ViraAPIError) as bad_err:
+            login_with_token(api_client=ui_client, token="wrong", session_state=state)
+        assert bad_err.value.is_unauthorized
+
+        # Customer sees ONLY customer_portal
+        ident_c = login_with_token(api_client=ui_client, token="t-cust", session_state=state)
+        assert get_allowed_pages_for_role(ident_c["role"]) == ("customer_portal",)
+        assert has_page_access(ident_c["role"], "customer_portal") is True
+        assert has_page_access(ident_c["role"], "reviewer_dashboard") is False
+        assert has_page_access(ident_c["role"], "reconciliation_dashboard") is False
+        assert get_auth_token(state) == "t-cust"
+
+        # Logout clears auth state completely
+        logout(state)
+        assert get_authenticated_caller(state) is None
+        assert get_auth_token(state) is None
+
+        # Human reviewer sees ONLY reviewer_dashboard; Finance sees ONLY reconciliation_dashboard
+        ident_r = login_with_token(api_client=ui_client, token="t-rev", session_state=state)
+        assert get_allowed_pages_for_role(ident_r["role"]) == ("reviewer_dashboard",)
+        assert has_page_access(ident_r["role"], "customer_portal") is False
+
+        ident_f = login_with_token(api_client=ui_client, token="t-fin", session_state=state)
+        assert get_allowed_pages_for_role(ident_f["role"]) == ("reconciliation_dashboard",)
+        assert has_page_access(ident_f["role"], "reviewer_dashboard") is False
+
+        # Admin sees ONLY operations_dashboard (strictly isolated from customer/reviewer/finance pages)
+        ident_a = login_with_token(api_client=ui_client, token="t-adm", session_state=state)
+        assert get_allowed_pages_for_role(ident_a["role"]) == ("operations_dashboard",)
+        assert has_page_access(ident_a["role"], "operations_dashboard") is True
+        assert has_page_access(ident_a["role"], "customer_portal") is False
+        assert has_page_access(ident_a["role"], "reviewer_dashboard") is False
+        assert has_page_access(ident_a["role"], "reconciliation_dashboard") is False
+
+        # Unknown/unmapped UI role fails closed
+        unmapped_client = _mock_client(
+            lambda _req: httpx.Response(
+                200,
+                json={"caller_id": "unknown-1", "role": "guest_auditor", "is_dev_auth": True},
+            ),
+            token="t-guest",
+        )
+        with pytest.raises(ValueError, match="no permitted dashboard"):
+            login_with_token(api_client=unmapped_client, token="t-guest", session_state=state)

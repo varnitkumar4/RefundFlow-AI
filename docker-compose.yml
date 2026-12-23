@@ -1,16 +1,15 @@
-
 services:
   postgres:
     image: postgres:16
     container_name: vira_postgres
 
-    # Database configuration from local .env
+    # Database configuration from local .env or environment
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
 
-    # Expose PostgreSQL to our local application
+    # Expose PostgreSQL to local host development
     ports:
       - "5432:5432"
 
@@ -18,7 +17,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
-    # Check whether PostgreSQL is ready
+    # Verify PostgreSQL readiness
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -27,5 +26,101 @@ services:
 
     restart: unless-stopped
 
+  # Controlled one-shot Alembic migration runner (`docker compose --profile app run --rm migrate`)
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  # Production multi-worker FastAPI service (`docker compose --profile app up -d`)
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      CHROMA_PERSIST_DIRECTORY: /app/chroma_db
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/app/chroma_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 25s
+      retries: 5
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  # Streamlit role-based UI service (communicates with API over HTTP)
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      VIRA_API_BASE_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      [
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.address",
+        "0.0.0.0",
+        "--server.port",
+        "8501",
+        "--server.headless",
+        "true",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)",
+        ]
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+    stop_grace_period: 10s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
+  chroma_data:

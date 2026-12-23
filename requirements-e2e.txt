@@ -1,0 +1,2 @@
+# Browser E2E testing dependencies (kept separate from production requirements.txt)
+playwright==1.66.1
