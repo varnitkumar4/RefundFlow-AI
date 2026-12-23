@@ -1,79 +1,179 @@
-# VIRA AI – RefundFlow AI
+# VIRA AI – Intelligent Refund Management System
 
-VIRA AI (Varnit Intelligent Refund Agent) is an AI-powered refund management and resolution system built with LangGraph, FastAPI, Streamlit, PostgreSQL 16, SQLAlchemy, and ChromaDB.
+**AI-Powered · Multi-Agent Architecture · RAG · LangGraph · Human-in-the-Loop**
 
-## Tech Stack
+VIRA AI (Varnit Intelligent Refund Agent) is an AI-powered refund management and orchestration system. It analyzes refund requests, retrieves relevant policies, detects potential fraud and duplicate claims, evaluates submitted evidence, and helps authorized human reviewers make informed decisions.
 
-- Python 3.11.9
-- FastAPI & Uvicorn
-- Streamlit
-- LangGraph & LangChain
-- Groq LLM (optional adapter; offline deterministic mock supported)
-- PostgreSQL 16 & SQLAlchemy + Alembic
-- ChromaDB & Hugging Face / Mock Embeddings
+Built with **Python, LangGraph, LangChain, FastAPI, Streamlit, PostgreSQL, and ChromaDB**, VIRA AI combines specialized AI agents with deterministic business rules and mandatory human authorization.
 
-## Key Capabilities
-
-- Authenticated refund submission and HMAC-SHA256 webhook ingestion with idempotency protection
-- Order existence, customer ownership, payment status, and amount verification
-- Five parallel LangGraph analysis agents (Policy RAG, Fraud Detection, Sentiment Analysis, Duplicate Detection, Evidence Verification)
-- Mandatory Human-in-the-Loop (HITL) approval queue, claim, and decision resume (`approved` / `rejected` / `need_evidence`)
-- Evidence collection pause/resume (`image_contents_verified=False` unless verified by a human)
-- Mock payment execution with strict 3-attempt cap (`attempt_number BETWEEN 1 AND 3`)
-- Manual reconciliation & finance escalation with post-workflow service-level re-entry
-- Customer notifications and append-only audit trail
-- Role-separated Streamlit console for Customer, Human Reviewer, and Finance Reviewer workflows
+> **Core principle:** AI analyzes and recommends. Authorized humans approve. Payment execution happens only after verified human approval.
 
 ---
 
+## Project Highlights
+
+- Five parallel AI agents for policy analysis, fraud detection, sentiment analysis, duplicate detection, and evidence verification.
+- Policy RAG for retrieving relevant refund policies and grounding analysis.
+- Mandatory Human-in-the-Loop (HITL) approval before every payment execution.
+- Evidence collection with workflow pause and resume.
+- Idempotent request handling and duplicate-refund protection.
+- Maximum of three total payment attempts.
+- Manual reconciliation for unknown payment outcomes and exhausted attempts.
+- PostgreSQL-backed durable LangGraph workflow checkpoints.
+- Role-separated dashboards for customers, human reviewers, finance reviewers, and operations.
+- Audit logging, operational metrics, health checks, and alert handling.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[Customer / Webhook] --> B[FastAPI Ingestion]
+    B --> C[Validation & Order / Payment Verification]
+    C --> D[Customer Context]
+    D --> E[LangGraph Orchestrator]
+
+    E --> F1[Policy RAG Agent]
+    E --> F2[Fraud Detection Agent]
+    E --> F3[Sentiment Analysis Agent]
+    E --> F4[Duplicate Refund Agent]
+    E --> F5[Evidence Verification Agent]
+
+    F1 --> G[Aggregate Agent Results]
+    F2 --> G
+    F3 --> G
+    F4 --> G
+    F5 --> G
+
+    G --> H[Deterministic Eligibility & Routing]
+    H --> I[Authorized Human Review]
+    I -->|Approved| J[Payment Execution]
+    I -->|Rejected| K[Audit & Closure]
+    I -->|More Evidence| L[Evidence Collection]
+    L --> E
+
+    J -->|Success| K
+    J -->|Unknown / Attempts Exhausted| M[Manual Reconciliation]
+    M --> K
+    K --> N[Notification & Audit Trail]
+
+    O[(PostgreSQL)] --- E
+    P[(ChromaDB)] --- F1
+```
+
+## The Five AI Agents
+
+| Agent | Responsibility |
+|---|---|
+| **Policy RAG Agent** | Retrieves relevant refund policies and analyzes policy compliance. |
+| **Fraud Detection Agent** | Identifies suspicious patterns and potential fraud signals. |
+| **Sentiment Analysis Agent** | Analyzes customer sentiment and communication context. |
+| **Duplicate Refund Agent** | Detects duplicate or repeated refund requests. |
+| **Evidence Verification Agent** | Analyzes submitted evidence and identifies verification requirements. |
+
+All five agents provide advisory analysis. They cannot independently approve refunds or execute payments.
+
+## End-to-End Workflow
+
+1. **Request ingestion:** Accept authenticated refund requests or verified webhook events.
+2. **Validation:** Validate request data, order ownership, payment status, and refund amount.
+3. **Customer context:** Load relevant customer refund history.
+4. **Parallel analysis:** Run the five specialized agents through LangGraph.
+5. **Eligibility evaluation:** Apply deterministic business rules to the analysis results.
+6. **Human review:** Route the request to an authorized human reviewer.
+7. **Payment execution:** Execute only after verified human approval.
+8. **Reconciliation:** Route unknown payment outcomes and exhausted attempts to finance review.
+9. **Audit and notification:** Record workflow events and notify relevant users.
+
+## Technology Stack
+
+| Category | Technologies |
+|---|---|
+| Language | Python 3.11 |
+| AI orchestration | LangGraph, LangChain |
+| LLM integration | Groq adapter, deterministic mock |
+| Backend | FastAPI, Uvicorn |
+| Frontend | Streamlit |
+| Database | PostgreSQL 16, SQLAlchemy |
+| Migrations | Alembic |
+| Vector database | ChromaDB |
+| Embeddings | Hugging Face / Mock Embeddings |
+| Containerization | Docker, Docker Compose |
+| Reverse proxy | Nginx |
+| Testing | Pytest, browser E2E |
+
+## Financial Safety & Reliability
+
+- Every payment execution requires authorization verified by the backend.
+- AI agents and automated actors cannot approve or execute refunds.
+- A maximum of **three total payment attempts** is enforced.
+- Unknown payment outcomes are routed to manual reconciliation and are never automatically retried.
+- Idempotency controls help prevent duplicate refund processing.
+- Financial history and audit records are maintained for traceability.
+- Missing evidence can trigger an evidence-collection workflow rather than automatic rejection.
+
+## Application Dashboards
+
+The Streamlit application provides role-separated interfaces:
+
+- **Customer Portal:** Submit refund requests, track status, and upload supporting evidence.
+- **Human Reviewer:** Review policy findings, risk signals, and evidence; then submit an authorized decision.
+- **Finance Reviewer:** Investigate reconciliation cases, inspect payment attempts, and resolve gateway outcomes.
+- **Operations Dashboard:** View aggregate operational health, metrics, and alerts.
+
+*Add verified application screenshots or a short demo recording here when available.*
+
 ## Local Development Setup
 
-### 1. Start PostgreSQL (Docker Desktop)
+### Prerequisites
+
+- Python 3.11
+- Docker Desktop
+- Git
+
+### 1. Clone the repository
+
+```powershell
+git clone https://github.com/varnitkumar4/RefundFlow-AI.git
+cd RefundFlow-AI
+```
+
+### 2. Create and activate a virtual environment
+
+```powershell
+py -3.11 -m venv vira_env
+.\vira_env\Scripts\Activate.ps1
+```
+
+### 3. Install dependencies
+
+```powershell
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 4. Configure environment variables
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Review `.env` and set a local PostgreSQL password and any required development settings. The example file uses mock LLM, payment, email, and embedding providers by default. Never commit `.env`, real credentials, tokens, or secrets.
+
+### 5. Start PostgreSQL
 
 ```powershell
 docker compose up -d
 ```
 
-Ensure `.env` is configured from `.env.example` (never commit `.env`). Run Alembic migrations if initializing a fresh database:
+### 6. Apply database migrations
 
 ```powershell
-.\vira_env\Scripts\python.exe -m alembic upgrade head
+python -m alembic upgrade head
 ```
 
-### 2. Environment Variables
+### 7. Configure development authentication
 
-| Variable | Purpose | Default / Example |
-| :--- | :--- | :--- |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` | PostgreSQL 16 connection | `localhost:5432` |
-| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT` | SQLAlchemy engine connection pool limits | `5`, `10`, `30` |
-| `WORKFLOW_CHECKPOINTER_BACKEND` | LangGraph checkpointer backend (`postgres` or `memory`) | `postgres` |
-| `WORKFLOW_CHECKPOINTER_AUTO_SETUP` | Run `PostgresSaver.setup()` on FastAPI startup | `true` |
-| `WORKFLOW_CHECKPOINTER_POOL_MIN_SIZE`, `WORKFLOW_CHECKPOINTER_POOL_MAX_SIZE`, `WORKFLOW_CHECKPOINTER_POOL_TIMEOUT` | `psycopg_pool.ConnectionPool` settings for `PostgresSaver` | `1`, `10`, `30.0` |
-| `CHROMA_PERSIST_DIRECTORY`, `CHROMA_POLICY_COLLECTION` | ChromaDB vector store path & collection | `./chroma_db`, `refund_policies` |
-| `RAG_EMBEDDING_PROVIDER` | Embedding backend (`mock` or `huggingface`) | `mock` |
-| `GROQ_API_KEY` | Optional Groq API credential (not required for tests/mock mode) | `""` |
-| `VIRA_DEV_TOKENS_JSON` | **DEV-ONLY** JSON map of Bearer token -> caller metadata | empty (fail-closed `401`) |
-| `AUTH_MODE` | Authentication provider mode (`dev` or `oidc`) | `dev` (`oidc` required in `production`) |
-| `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, `OIDC_ALGORITHMS` | OIDC JWT issuer, audience, JWKS URI, permitted asymmetric algorithms | unset / `RS256,ES256` |
-| `OIDC_ROLE_CLAIM`, `OIDC_CUSTOMER_ID_CLAIM`, `OIDC_REVIEWER_ID_CLAIM`, `OIDC_ROLE_MAP_JSON` | Explicit server-side claim-to-role & ID mapping | `roles`, `customer_id`, `reviewer_id` |
-| `VIRA_AUTHORIZED_REVIEWERS` | Comma-separated allowlist of human reviewer IDs | empty (fail-closed `403`) |
-| `VIRA_AUTHORIZED_FINANCE_REVIEWERS` | Comma-separated allowlist of finance reviewer IDs | empty (fail-closed `403`) |
-| `VIRA_WEBHOOK_SECRET`, `VIRA_WEBHOOK_SECRETS` | Active HMAC-SHA256 webhook secrets (supports rotation) | empty (fail-closed `503`) |
-| `WEBHOOK_REPLAY_WINDOW_SECONDS`, `WEBHOOK_REQUIRE_TIMESTAMP` | Replay timestamp tolerance & strict `X-Webhook-Timestamp` toggle | `300`, `false` |
-| `CORS_ALLOWED_ORIGINS`, `TRUSTED_HOSTS`, `EXPOSE_API_DOCS` | API hardening controls (wildcard `*` rejected in prod) | unset (docs off in prod/oidc) |
-| `RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_BACKEND` | Shared PostgreSQL or memory fixed-window rate limiting | `false`, `60`, `memory` |
-| `VIRA_MOCK_GATEWAY_MODE` | Optional dev mock gateway mode (`success`, `failure`, `unknown`, `pending`, `exception`) | unset |
-| `VIRA_MOCK_EMAIL_MODE` | Optional dev mock email mode (`success`, `failure`, `unknown`, `exception`) | unset |
-| `PAYMENT_GATEWAY_PROVIDER`, `PAYMENT_GATEWAY_BASE_URL`, `PAYMENT_GATEWAY_API_KEY`, `PAYMENT_GATEWAY_TIMEOUT_SECONDS` | Payment gateway adapter (`mock` in dev; mandatory HTTPS `http` in prod) | `mock`, `15.0` |
-| `EMAIL_PROVIDER`, `EMAIL_PROVIDER_BASE_URL`, `EMAIL_PROVIDER_API_KEY`, `EMAIL_FROM_ADDRESS` | Email delivery adapter (`mock` in dev; mandatory HTTPS `http` in prod) | `mock` |
-| `LLM_PROVIDER`, `LLM_MODEL_NAME`, `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` | LLM provider selection & bounded retry/timeout policy (`mock` or `groq`) | `mock`, `30.0`, `2` |
-| `TRUSTED_PROXY_IPS`, `REQUIRE_HTTPS_PROXY`, `MAX_REQUEST_BODY_BYTES`, `VIRA_SECRETS_DIR` | Reverse-proxy trust CIDRs, HTTPS proto enforcement, max payload limit, mounted secret dir | `""`, `false`, `8388608` |
-| `VIRA_API_BASE_URL` | FastAPI base URL used by Streamlit | `http://127.0.0.1:8000` |
-| `VIRA_API_TIMEOUT_SECONDS` | Streamlit HTTP request timeout | `30` |
-
-### 3. Development Authentication Setup (DEV/TEST ONLY)
-
-Configure `VIRA_DEV_TOKENS_JSON`, `VIRA_AUTHORIZED_REVIEWERS`, and `VIRA_AUTHORIZED_FINANCE_REVIEWERS` in your local PowerShell session before starting FastAPI. Replace `<token>` placeholders with locally generated values (never commit real tokens):
+For local development only, configure development tokens and reviewer allowlists in the PowerShell session used to start the API. Replace all token placeholders with locally generated values.
 
 ```powershell
 $env:VIRA_DEV_TOKENS_JSON = '{"<customer-token>":{"caller_id":"cust-demo","role":"customer","customer_id":1},"<reviewer-token>":{"caller_id":"rev-alice","role":"human_reviewer","reviewer_id":"alice_reviewer"},"<finance-token>":{"caller_id":"fin-alice","role":"finance_reviewer","reviewer_id":"fin_alice"},"<ops-token>":{"caller_id":"ops-admin","role":"admin"}}'
@@ -86,92 +186,97 @@ $env:VIRA_MOCK_GATEWAY_MODE = "success"
 $env:VIRA_MOCK_EMAIL_MODE = "success"
 ```
 
-### 4. Start FastAPI Backend (Single or Multi-Worker)
+These development tokens are not suitable for production. Production requires OIDC authentication and separately provisioned authorization allowlists and secrets.
 
-Single worker (local development):
-
-```powershell
-.\vira_env\Scripts\python.exe -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1
-```
-
-Multi-worker (`--workers 2`): each worker reconstructs its own SQLAlchemy session pool, `PostgresSaver` `psycopg_pool`, `PostgresWorkflowThreadStore`, `DevTokenAuthenticator`, reviewer/finance authorizers, and mock providers during FastAPI lifespan startup, coordinating workflow thread resumes, idempotency, and initial ChromaDB indexing through PostgreSQL.
-
-### 5. Start Streamlit Frontend
-
-In a separate terminal:
+### 8. Start the FastAPI backend
 
 ```powershell
-.\vira_env\Scripts\python.exe -m streamlit run app.py --server.port 8501
+python -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
----
+### 9. Start the Streamlit frontend
 
-## Role-Based Dashboard Usage
+Open a second terminal, activate the virtual environment, and run:
 
-1. **Customer Portal (`role="customer"`)**
-   - Submit refund requests with `order_id`, `transaction_id`, `refund_amount`, `refund_reason`, and idempotency key.
-   - Track refund status, human-review/reconciliation state, attempts count, and notifications.
-   - Upload supporting evidence files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.pdf`, <= 5 MB) for `awaiting_evidence` refunds (`image_contents_verified` remains `False` until human verification).
-2. **Human Reviewer Dashboard (`role="human_reviewer"`)**
-   - Filter and view accessible pending/claimed queue items with structured policy citations, risk signals, and evidence status.
-   - Claim a queued item (`human_review_queue` -> reviewer ID) before submitting `approved`, `rejected`, or `need_evidence`.
-   - Final decisions require confirmation and trigger workflow resume on the backend; payment execution cannot be triggered from the UI.
-3. **Finance & Reconciliation Dashboard (`role="finance_reviewer"`)**
-   - Filter reconciliation cases, inspect gateway references, payment attempt history, and audit trails.
-   - Assign cases, append investigation notes, verify gateway outcomes (`payment_succeeded` / `payment_failed` / `unknown`), escalate idempotently, and resolve cases.
-   - Supports both paused checkpoint resume (`workflow_resume`) and post-`END` escalated follow-up (`service_reentry`).
-4. **Operations Dashboard (`role="admin"`)**
-   - Strictly aggregate-only operational view (`GET /api/v1/ops/summary`) protected by `admin` role + `VIRA_AUTHORIZED_OPS_USERS` fail-closed allowlist (zero customer PII, emails, tokens, or refund payloads).
-   - Inspect subsystem readiness (`db_ok`, `checkpointer_ok`, `thread_store_ok`, `chroma_ok`, `rate_limiter_ok`), SQLAlchemy & `psycopg_pool` connection counts, AI agent failure rates, recent operational alerts, and bounded rate-limit cleanup (`POST /api/v1/ops/maintenance/rate-limits/cleanup`).
+```powershell
+.\vira_env\Scripts\Activate.ps1
+python -m streamlit run app.py --server.port 8501
+```
 
----
+Local endpoints:
 
-## Production Observability & Operational Reliability
+- API: http://127.0.0.1:8000
+- Streamlit: http://localhost:8501
 
-- **Structured Logging & Correlation:** `src/utils/logger.py` supports `LOG_FORMAT=json|text` and `LOG_LEVEL`, binds per-request `request_id` (`X-Request-ID` header validated or generated) and `thread_id`/`refund_id` via `contextvars` (isolated across concurrent requests/threads), and redacts DB/DSN credentials, bearer JWTs, API keys, webhook secrets, and email addresses across formatted logs and sanitized exception messages.
-- **Health, Liveness & Readiness Probes:**
-  - `GET /health`: backward-compatible summary probe.
-  - `GET /health/live`: lightweight process liveness probe (exempt from rate limiting, zero external DB dependencies).
-  - `GET /health/ready`: verifies PostgreSQL connectivity, `PostgresSaver` checkpointer health, `workflow_threads` accessibility, ChromaDB readiness, authenticator configuration, shared rate-limiter health (reusing the request DB session), and SQLAlchemy/`psycopg_pool` pool statistics (returns sanitized HTTP `503` if degraded).
-- **Cross-Worker Metrics & Protected Ops Endpoints:**
-  - `GET /metrics`: Prometheus `0.0.4` text exposition backed by `MetricsRegistry` + PostgreSQL `ops_metric_aggregates` in multi-worker PostgreSQL mode (serialized `_flush_lock` deterministic atomic delta upserts with zero double-counting, re-queue on DB failure without discarding pending deltas, bounded threshold/request-end/workflow-end/shutdown flush, TTL-filtered per-worker pool gauges, and local-memory fallback). Strictly enforces `FORBIDDEN_METRIC_LABELS` and requires `VIRA_METRICS_TOKEN` (`Authorization: Bearer` or `X-Metrics-Token`) or an authorized `admin` caller. Unavoidable crash window: metrics incremented mid-request before request completion/threshold flush remain in worker memory until flushed and can be lost on sudden `SIGKILL`/power loss.
-  - `GET /api/v1/ops/summary`, `GET /api/v1/ops/alerts`, `POST /api/v1/ops/alerts/recover`, and `POST /api/v1/ops/maintenance/rate-limits/cleanup`: restricted exclusively to callers with `role="admin"` (via explicitly configured `OIDC_ROLE_MAP_JSON` in OIDC mode or dev tokens in dev/test mode) **and** listed in `VIRA_AUTHORIZED_OPS_USERS` (fails closed when unset; `admin` never inherits human-review or finance-review permissions). Rate-limit cleanup prunes expired fixed windows in bounded batches (`RATE_LIMIT_RETENTION_SECONDS`, `RATE_LIMIT_CLEANUP_BATCH_SIZE`) via PostgreSQL connection-pinned `pg_try_advisory_lock` and requires an authorized operator or external scheduler.
-- **Outbox Alert Delivery & Failure Isolation:** `OperationalAlertManager` separates deduplication (`UNIQUE(dedup_key)` updating `occurrence_count`/`last_seen_at`) from outbox delivery (`pending` -> `delivering` row lease via `FOR UPDATE SKIP LOCKED` -> `delivered` or bounded retry up to `max_delivery_attempts` -> `failed_permanent`) across all eight categories (`PAYMENT_OUTCOME_UNKNOWN`, `PAYMENT_ATTEMPTS_EXHAUSTED`, `MANUAL_RECONCILIATION_ESCALATED`, `RECONCILIATION_CASE_OVERDUE`, `REPEATED_GATEWAY_FAILURES`, `WORKFLOW_CHECKPOINT_UNAVAILABLE`, `DATABASE_UNAVAILABLE`, `NOTIFICATION_DELIVERY_FAILED`). Guarantees **at-least-once** delivery for deliverable alerts while PostgreSQL is available, with safe local-logging fallback during DB outages so observability failures never interrupt refund workflows or HITL/payment safety gates.
-
----
+For the complete environment-variable reference and advanced configuration, see [`.env.example`](.env.example) and the documentation below.
 
 ## Running Tests
 
+Run the test suites with:
+
 ```powershell
-.\vira_env\Scripts\python.exe -m pytest tests/unit -v
-.\vira_env\Scripts\python.exe -m pytest tests/integration -v
-.\vira_env\Scripts\python.exe -m pytest -v
+python -m pytest tests/unit -v
+python -m pytest tests/integration -v
+python -m pytest tests/e2e_browser -v
+python -m pytest -v
 ```
+
+**Previously verified test result:** 306 passed, 0 failed, and 0 skipped across unit, integration, and browser E2E tests. Re-run the suite against the current checkout to reproduce these results.
+
+## Repository Structure
+
+```text
+RefundFlow-AI/
+├── src/
+│   ├── agents/          # Five specialized AI agents
+│   ├── api/             # FastAPI routes and authentication
+│   ├── database/        # Database models and persistence
+│   ├── graph/           # LangGraph workflow orchestration
+│   ├── rag/             # Policy RAG and vector retrieval
+│   ├── services/        # Refund, approval, payment, reconciliation
+│   ├── ui/              # Streamlit dashboard components
+│   └── utils/           # Logging, metrics, and utilities
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   └── e2e_browser/
+├── docs/                # Architecture, security, and operations docs
+├── alembic/             # Database migrations
+├── deploy/              # Deployment and Nginx configuration
+├── scripts/             # Operational and maintenance scripts
+├── app.py               # Streamlit entry point
+├── docker-compose.yml
+├── Dockerfile
+├── requirements.txt
+└── README.md
+```
+
+## Security & Production Readiness
+
+The project includes security-oriented controls such as OIDC/JWKS authentication support, role-based authorization, webhook HMAC verification, replay protection, rate limiting, secret handling, health checks, operational metrics, and audit logging.
+
+**Production deployment is not yet complete.** The current milestone integrates deterministic mock payment and email providers; no real payment processor or email provider is integrated. A production rollout still requires real external provider integrations and credentials, OIDC configuration, valid TLS certificates, approved data-retention policies, off-host encrypted backups, and configured operational schedulers.
+
+The demo policy documents are fictional examples for local development and testing, not real company or legal refund policies.
+
+Review the [Release Checklist](docs/release_checklist.md) before any production deployment.
+
+## Detailed Documentation
+
+- [Architecture](docs/architecture.md)
+- [Security](docs/security.md)
+- [Privacy & Retention](docs/privacy_and_retention.md)
+- [Deployment & Recovery](docs/deployment_and_recovery.md)
+- [Operations Runbook](docs/operations_runbook.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Release Checklist](docs/release_checklist.md)
+
+## Author
+
+**Varnit Kumar**
+
+[GitHub Profile](https://github.com/varnitkumar4) · [Project Repository](https://github.com/varnitkumar4/RefundFlow-AI)
 
 ---
 
-## Documentation & Operational Handover
-
-- [docs/architecture.md](docs/architecture.md) — End-to-end Stages 1–9 LangGraph, FastAPI, RAG, and financial safety architecture
-- [docs/security.md](docs/security.md) — OIDC/JWKS, RBAC, webhooks, proxy trust, mounted secrets, and PII controls
-- [docs/privacy_and_retention.md](docs/privacy_and_retention.md) — Field-level PII inventory, anonymization hardening, and retention enforcement matrix
-- [docs/deployment_and_recovery.md](docs/deployment_and_recovery.md) — Docker Compose, Nginx TLS reverse proxy, PostgreSQL backups, isolated restore, and DR
-- [docs/operations_runbook.md](docs/operations_runbook.md) — Day-to-day startup/shutdown, migrations, alert recovery, rate-limit cleanup, reconciliation, and rollback
-- [docs/troubleshooting.md](docs/troubleshooting.md) — Failure triage for PostgreSQL, ChromaDB, Alembic, OIDC, proxy, and external adapters
-- [docs/release_checklist.md](docs/release_checklist.md) — External credentials, legal gates, preflight checks, and release sign-off checklist
-
-### Browser E2E Suite
-
-```powershell
-.\vira_env\Scripts\python.exe -m pytest tests/e2e_browser -v
-```
-
----
-
-## Known Limitations & Security Notes
-
-- **Durable Persistence & Multi-Worker Runtime Safety:** LangGraph workflow checkpoints (`PostgresSaver` via `psycopg_pool`) and thread metadata (`workflow_threads` via `PostgresWorkflowThreadStore`) persist in PostgreSQL 16 across application restarts and multiple Uvicorn workers (`WORKFLOW_CHECKPOINTER_BACKEND=postgres`). Every worker independently reconstructs trusted runtime dependencies (session factory, authenticator, separate human-reviewer vs. finance-reviewer authorizers, webhook secret, mock gateway, and mock email provider) from server-side configuration during FastAPI lifespan startup, and binds per-invocation runtime context via `contextvars` so concurrent async/sync requests never leak context across callers.
-- **Database & Multi-Worker Coordination:** Concurrent refund submissions coordinate via `workflow_threads.idempotency_key` reservations plus `PaymentTransaction` `FOR UPDATE` row locking; concurrent resumes on the same workflow thread serialize across workers via PostgreSQL connection-pinned `pg_advisory_lock` + post-lock DB state re-validation; initial `./chroma_db` policy indexing is similarly serialized at worker startup. Startup or payment approval fails closed if required PostgreSQL connectivity, authorizers, tokens, or gateway configuration are missing.
-- **Isolated Unit Tests:** Offline unit tests inject `MemorySaver` (`WORKFLOW_CHECKPOINTER_BACKEND=memory` or `checkpointer_backend="memory"`) and in-memory `WorkflowThreadStore` without requiring PostgreSQL.
-- **Authentication & API Hardening:** `AUTH_MODE=oidc` verifies asymmetric OIDC/OAuth2 JWTs (`RS256`/`ES256` via `PyJWT[crypto]`) against cached/rotating JWKS keys (`iss`, `aud`, `exp`, `nbf`, `sub`) with strict server-side role mapping (`OIDC_ROLE_MAP_JSON`) and fail-closed missing-config behavior. `DevTokenAuthenticator` (`VIRA_DEV_TOKENS_JSON`) is restricted exclusively to `development`/`test` modes and is rejected in `APP_ENV=production`. Swagger/OpenAPI docs default off in `production`/`oidc`, wildcard CORS (`*`) is disallowed, `TrustedHostMiddleware` is enforced when `TRUSTED_HOSTS` is configured, webhook HMAC supports secret rotation + `X-Webhook-Timestamp` replay windows, and `PostgresRateLimiter` provides multi-worker shared fixed-window rate limiting (Redis may be swapped in behind `RateLimiterProtocol` for ultra-high QPS).
-- **Mock Payment & Notification Providers & Shared ChromaDB:** Only deterministic mock providers (`VIRA_MOCK_GATEWAY_MODE`, `VIRA_MOCK_EMAIL_MODE`) are integrated in the current milestone (no real payment processor or email provider), and `--workers 2` shares a local `./chroma_db` directory for policy RAG reads (external vector service recommended for multi-host horizontal scaling).
+*Built as a practical exploration of multi-agent AI orchestration, RAG, workflow automation, financial safety, and human-supervised decision systems.*
