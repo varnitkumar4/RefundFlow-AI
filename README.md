@@ -173,6 +173,27 @@ Copy-Item .env.example .env
 
 Review `.env` and set a local PostgreSQL password and any required development settings. The example file uses mock LLM, payment, email, and embedding providers by default. Never commit `.env`, real credentials, tokens, or secrets.
 
+#### Optional: Configure Groq LLM
+
+By default, the application uses a deterministic mock LLM. To enable real LLM responses through Groq, update the following variables in your local `.env` file:
+
+```env
+LLM_PROVIDER=groq
+LLM_MODEL_NAME=openai/gpt-oss-120b
+GROQ_API_KEY=your-groq-api-key
+```
+
+Get your API key from [Groq Console](https://console.groq.com/).
+
+Keep your API key private. Never commit your `.env` file or expose API credentials in source code, logs, or screenshots.
+
+To switch back to the mock LLM, set:
+
+```env
+LLM_PROVIDER=mock
+```
+
+
 ### 5. Start PostgreSQL
 
 ```powershell
