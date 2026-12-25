@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from src.agents.llm import AgentLLM, create_llm_client
 from src.api.auth import (
     AuthenticatedCaller,
     DevTokenAuthenticator,
@@ -49,6 +50,7 @@ from src.api.thread_store import (
 )
 from src.config.settings import (
     is_dev_or_test_env,
+    is_placeholder_secret,
     parse_and_validate_oidc_algorithms,
     parse_trusted_proxy_networks,
     settings,
@@ -279,6 +281,74 @@ def _resolve_default_embedding_provider() -> Any | None:
     return provider
 
 
+def _resolve_llm_client_from_settings(
+    *,
+    explicit_llm_client: AgentLLM | None = None,
+    validate_credentials: bool = True,
+) -> AgentLLM:
+    """Resolve the runtime AgentLLM client from centralized settings without exposing secrets."""
+    if explicit_llm_client is not None:
+        return explicit_llm_client
+
+    env_provider = os.getenv("LLM_PROVIDER")
+    if env_provider is not None:
+        selected = env_provider.strip().lower()
+        if not selected:
+            raise ValueError(
+                "LLM_PROVIDER must not be empty; supported providers: mock, groq"
+            )
+    else:
+        selected = (settings.LLM_PROVIDER or "mock").strip().lower()
+    if selected == "mock":
+        return create_llm_client(provider="mock")
+
+    if selected == "groq":
+        # Check explicit environment override first so blank env vars cannot fall back to stale settings.
+        env_key = os.getenv("GROQ_API_KEY")
+        raw_api_key = env_key.strip() if env_key is not None else settings.GROQ_API_KEY
+        if validate_credentials and is_placeholder_secret(raw_api_key):
+            raise ValueError(
+                "GROQ_API_KEY must be configured with a non-placeholder API key when LLM_PROVIDER='groq'."
+            )
+
+        env_model = os.getenv("LLM_MODEL_NAME")
+        raw_model = env_model.strip() if env_model is not None else settings.LLM_MODEL_NAME
+        if not raw_model or any(ch.isspace() for ch in raw_model):
+            raise ValueError(
+                "LLM_MODEL_NAME must be a non-empty identifier without spaces when LLM_PROVIDER='groq'."
+            )
+
+        raw_timeout = _get_env_or_setting("LLM_TIMEOUT_SECONDS")
+        try:
+            timeout_val = (
+                float(raw_timeout)
+                if raw_timeout
+                else float(settings.LLM_TIMEOUT_SECONDS)
+            )
+        except ValueError as exc:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be a valid number.") from exc
+
+        raw_retries = _get_env_or_setting("LLM_MAX_RETRIES")
+        try:
+            retries_val = (
+                int(raw_retries)
+                if raw_retries
+                else int(settings.LLM_MAX_RETRIES)
+            )
+        except ValueError as exc:
+            raise ValueError("LLM_MAX_RETRIES must be a valid integer.") from exc
+
+        return create_llm_client(
+            provider="groq",
+            model_name=raw_model,
+            timeout=timeout_val,
+            max_retries=retries_val,
+            api_key=raw_api_key if raw_api_key else None,
+        )
+
+    return create_llm_client(provider=selected)
+
+
 def _ensure_policy_collection_indexed(
     *,
     persist_directory: str,
@@ -479,6 +549,7 @@ def create_app(
     persist_directory: str | None = None,
     collection_name: str | None = None,
     embedding_provider: Any | None = None,
+    llm_client: AgentLLM | None = None,
     min_similarity: float | None = None,
     auto_index_policies: bool = True,
     authenticator: Any | None = None,
@@ -686,6 +757,10 @@ def create_app(
         explicit_provider=default_email_provider,
         enforce_production=(workflow is None),
     )
+    resolved_llm_client = _resolve_llm_client_from_settings(
+        explicit_llm_client=llm_client,
+        validate_credentials=(workflow is None),
+    )
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -755,6 +830,7 @@ def create_app(
         fastapi_app.state.chroma_persist_directory = resolved_persist_dir
         fastapi_app.state.chroma_collection_name = resolved_collection
         fastapi_app.state.embedding_provider = resolved_embedding
+        fastapi_app.state.llm_client = resolved_llm_client
         fastapi_app.state.email_provider = worker_email
         fastapi_app.state.default_gateway = worker_gateway
         fastapi_app.state.require_configured_gateway = workflow is None
@@ -813,6 +889,7 @@ def create_app(
                     "persist_directory": resolved_persist_dir,
                     "collection_name": resolved_collection,
                     "embedding_provider": resolved_embedding,
+                    "llm_client": resolved_llm_client,
                     "default_gateway": worker_gateway,
                     "default_authorizer": worker_reviewer_auth,
                     "default_email_provider": worker_email,

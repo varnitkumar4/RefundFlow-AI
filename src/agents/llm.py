@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+import math
 import time
 from typing import Any, Literal, Protocol
 
@@ -202,7 +203,7 @@ class GroqLLMClient:
         resolved_timeout = (
             float(timeout) if timeout is not None else float(settings.LLM_TIMEOUT_SECONDS)
         )
-        if resolved_timeout <= 0.0 or resolved_timeout > 120.0:
+        if not math.isfinite(resolved_timeout) or resolved_timeout <= 0.0 or resolved_timeout > 120.0:
             raise ValueError("timeout must be > 0 and <= 120 seconds")
         resolved_retries = (
             int(max_retries) if max_retries is not None else int(settings.LLM_MAX_RETRIES)
@@ -494,6 +495,10 @@ class GroqLLMClient:
 def create_llm_client(
     provider: str | None = None,
     model_name: str | None = None,
+    *,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+    api_key: str | None = None,
 ) -> AgentLLM:
     """Factory for creating an AgentLLM instance without silent fallback."""
 
@@ -505,8 +510,9 @@ def create_llm_client(
     if selected == "groq":
         return GroqLLMClient(
             model_name=model_name or settings.LLM_MODEL_NAME,
-            timeout=settings.LLM_TIMEOUT_SECONDS,
-            max_retries=settings.LLM_MAX_RETRIES,
+            timeout=timeout if timeout is not None else settings.LLM_TIMEOUT_SECONDS,
+            max_retries=max_retries if max_retries is not None else settings.LLM_MAX_RETRIES,
+            api_key=api_key,
         )
     raise ValueError(
         f"Unsupported LLM provider '{selected}'. Supported providers: mock, groq"
