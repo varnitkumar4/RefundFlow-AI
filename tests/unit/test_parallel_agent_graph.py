@@ -427,3 +427,76 @@ def test_eligibility_boundary_rules_and_safety_invariants():
     assert risky_res.eligibility_recommendation.duplicate_type == "active_refund_exists"
     assert "frequent_refund_requests" in risky_res.eligibility_recommendation.risk_signals
     assert "session" not in set(create_initial_graph_state(ctx).keys())
+
+
+def test_shared_vector_store_init_failure_fails_closed_without_parallel_reinit(monkeypatch):
+    """If shared PolicyVectorStore init fails, parallel RAG agents must NOT independently init ChromaDB."""
+    import src.graph.agent_graph as agent_graph_mod
+    import src.rag.policy_retriever as retriever_mod
+
+    shared_init_calls = 0
+    retriever_fallback_calls = 0
+
+    def _failing_shared_store(*_args, **_kwargs):
+        nonlocal shared_init_calls
+        shared_init_calls += 1
+        raise RuntimeError("Simulated RustBindingsAPI / ChromaDB shared init failure")
+
+    def _forbid_retriever_store(*_args, **_kwargs):
+        nonlocal retriever_fallback_calls
+        retriever_fallback_calls += 1
+        raise AssertionError("Parallel RAG agent attempted independent PolicyVectorStore initialization!")
+
+    monkeypatch.setattr(agent_graph_mod, "PolicyVectorStore", _failing_shared_store)
+    monkeypatch.setattr(retriever_mod, "PolicyVectorStore", _forbid_retriever_store)
+
+    res = run_parallel_agent_analysis(
+        _sample_context(),
+        fraud_agent=lambda c: _ok_result("fraud_detection"),
+        sentiment_agent=lambda c: _ok_result("sentiment_analysis"),
+        duplicate_agent=lambda c: _ok_result("duplicate_refund"),
+    )
+
+    assert shared_init_calls == 1
+    assert retriever_fallback_calls == 0
+
+    policy_res = res.agent_results["policy_rag"]
+    evidence_res = res.agent_results["evidence_verification"]
+    assert policy_res.status == "unavailable"
+    assert policy_res.policy_outcome == "retrieval_error"
+    assert policy_res.policy_compliant is None
+    assert policy_res.error is not None
+    assert policy_res.error.error_type == "PolicyRetrievalError"
+    assert policy_res.requires_human_review is True
+    assert policy_res.can_auto_approve is False
+    assert policy_res.can_execute_refund is False
+
+    assert evidence_res.status == "unavailable"
+    assert evidence_res.evidence_status == "unknown"
+    assert evidence_res.recommended_action == "manual_review_required"
+    assert evidence_res.error is not None
+    assert evidence_res.error.error_type == "PolicyRetrievalError"
+    assert evidence_res.requires_human_review is True
+    assert evidence_res.can_auto_approve is False
+    assert evidence_res.can_execute_refund is False
+
+    # Sibling non-RAG agents remain isolated and complete normally
+    assert res.agent_results["fraud_detection"].status == "completed"
+    assert res.agent_results["sentiment_analysis"].status == "completed"
+    assert res.agent_results["duplicate_refund"].status == "completed"
+    assert res.aggregated_analysis.successful_agent_count == 3
+    assert set(res.aggregated_analysis.failed_agents) == {
+        "policy_rag",
+        "evidence_verification",
+    }
+    assert {err.agent_name for err in res.graph_errors} == {
+        "policy_rag",
+        "evidence_verification",
+    }
+    assert res.aggregated_analysis.incomplete_analysis is True
+    assert res.aggregated_analysis.overall_status == "incomplete_manual_review_required"
+    assert res.eligibility_recommendation.policy_compliant is None
+    assert res.eligibility_recommendation.requires_human_review is True
+    assert res.requires_human_review is True
+    assert res.can_auto_approve is False
+    assert res.can_execute_refund is False

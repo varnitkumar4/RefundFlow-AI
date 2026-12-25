@@ -18,10 +18,12 @@ from src.api.thread_store import WorkflowThreadStore
 from src.config.settings import (
     Settings,
     parse_trusted_proxy_networks,
+    settings,
     validate_production_deployment_settings,
 )
 from src.database.schema_guard import get_expected_alembic_heads
 from src.graph.checkpointer import create_memory_checkpointer
+from src.rag.embeddings import MockEmbeddingProvider
 
 
 def _make_oidc_test_app_kwargs():
@@ -243,6 +245,9 @@ def test_dependency_outage_503_and_app_rollback_compatibility(tmp_path):
                 session_factory=sf,
                 persist_directory=str(chroma_dir),
                 collection_name="rollback_policies",
+                embedding_provider=MockEmbeddingProvider(
+                    dimension=settings.RAG_EMBEDDING_DIMENSION
+                ),
                 verify_schema_on_startup=True,
                 workflow=_FakeWF(),
                 **_make_oidc_test_app_kwargs(),

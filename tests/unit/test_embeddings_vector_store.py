@@ -66,7 +66,10 @@ def test_embedding_validation_invalid_empty_and_non_finite():
         validate_vector([True, 0.2], expected_dimension=2)
 
 
-def test_huggingface_adapter_fails_actionably_without_silent_fallback(tmp_path: Path):
+def test_huggingface_adapter_fails_actionably_without_silent_fallback(tmp_path: Path, monkeypatch):
+    import builtins
+    import sys
+
     # Missing local_model_path fails clearly without downloading or falling back to mock.
     missing_path_provider = HuggingFaceEmbeddingProvider(
         model_name="sentence-transformers/all-MiniLM-L6-v2",
@@ -76,9 +79,19 @@ def test_huggingface_adapter_fails_actionably_without_silent_fallback(tmp_path: 
         missing_path_provider.embed_query("refund window")
 
     # Missing sentence_transformers dependency fails clearly (does not fall back to mock).
+    monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
+    real_import = builtins.__import__
+
+    def _block_st(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "sentence_transformers" or name.startswith("sentence_transformers."):
+            raise ImportError("Simulated missing sentence_transformers")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _block_st)
     no_pkg_provider = create_embedding_provider(provider_name="huggingface")
     with pytest.raises(RuntimeError, match="sentence-transformers"):
         no_pkg_provider.embed_query("refund window")
+    monkeypatch.undo()
 
     # Mocked sentence-transformer loader works cleanly and validates output vectors.
     class _FakeModel:
@@ -95,6 +108,15 @@ def test_huggingface_adapter_fails_actionably_without_silent_fallback(tmp_path: 
     assert fake_hf.dimension == 4
     assert fake_hf.embed_documents(["policy text"]) == [[0.5, 0.5, 0.5, 0.5]]
     assert fake_hf.embed_query("query text") == [0.5, 0.5, 0.5, 0.5]
+
+    # _resolve_default_embedding_provider rejects non-positive/invalid RAG_EMBEDDING_DIMENSION in HF mode
+    from src.api.app import _resolve_default_embedding_provider
+
+    for bad_dim in ("0", "-1", "abc"):
+        monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "huggingface")
+        monkeypatch.setenv("RAG_EMBEDDING_DIMENSION", bad_dim)
+        with pytest.raises(ValueError, match="RAG_EMBEDDING_DIMENSION"):
+            _resolve_default_embedding_provider()
 
 
 def test_vector_store_index_reindex_update_search_and_persistence(tmp_path: Path):

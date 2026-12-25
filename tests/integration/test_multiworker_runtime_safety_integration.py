@@ -261,7 +261,7 @@ def test_multiworker_cross_worker_workflow_concurrent_resumes_and_isolation(
                     "transaction_id": tx_id,
                     "refund_amount": amt,
                     "refund_reason": "Damaged monitor screen cracked in transit box",
-                    "customer_message": "Monitor arrived broken.",
+                    "customer_message": "Monitor arrived broken; requesting damaged item refund under return policy.",
                     "idempotency_key": idem_key,
                 }
                 if ev is not None:

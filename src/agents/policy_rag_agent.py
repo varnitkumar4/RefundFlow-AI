@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from pydantic import Field
@@ -65,19 +66,127 @@ class PolicyAgentResult(BaseAgentResult):
     preserves_window_distinction: bool = False
 
 
-def build_policy_query(context: AgentContext) -> str:
-    """Build a grounded search query from refund reason, amount, and evidence context."""
+_WORD_RE = re.compile(r"[a-zA-Z]{2,}")
+_VOWEL_RE = re.compile(r"[aeiouy]", re.IGNORECASE)
+_REPEATED_CHAR_RE = re.compile(r"([a-z])\1\1", re.IGNORECASE)
+_CONSONANT_CLUSTER_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{5,}", re.IGNORECASE)
+_KEYBOARD_MASH_RE = re.compile(
+    r"(?:qwer|wert|erty|rtyu|tyui|yuio|uiop|poiu|oiuy|iuyt|uytr|ytre|trew|rewq|"
+    r"asdf|sdfg|dfgh|fghj|ghjk|hjkl|lkjh|kjhg|jhgf|hgfd|gfds|fdsa|"
+    r"zxcv|xcvb|cvbn|vbnm|mnbv|nbvc|bvcx|vcxz)",
+    re.IGNORECASE,
+)
+_DAMAGE_WORD_GROUP = r"(?:damage|damaged|defect|defects|defective|broken)"
+_NEGATED_DAMAGE_RE = re.compile(
+    rf"\b(?:no|not|neither|without|zero)\s+(?:any\s+|visible\s+)?"
+    rf"{_DAMAGE_WORD_GROUP}(?:\s*(?:,|/|\bor\b|\bnor\b)\s*(?:any\s+)?{_DAMAGE_WORD_GROUP})*\b",
+    re.IGNORECASE,
+)
+_DAMAGE_DEFECT_RE = re.compile(
+    r"\b(?:damaged|damage|defective|defect|broken|incorrect|wrong\s+item|seller\s+error)\b",
+    re.IGNORECASE,
+)
+_GENERIC_CLAIM_WORDS: frozenset[str] = frozenset(
+    {
+        "refund",
+        "return",
+        "request",
+        "item",
+        "items",
+        "order",
+        "product",
+        "help",
+        "please",
+        "issue",
+        "problem",
+        "money",
+        "back",
+        "want",
+        "need",
+        "this",
+        "that",
+        "these",
+        "those",
+        "with",
+        "for",
+        "the",
+        "and",
+        "but",
+        "is",
+        "it",
+        "its",
+        "on",
+        "in",
+        "of",
+        "to",
+        "my",
+        "me",
+        "we",
+        "you",
+        "was",
+        "were",
+        "are",
+        "be",
+        "have",
+        "has",
+        "had",
+        "not",
+        "just",
+        "any",
+    }
+)
 
-    parts: list[str] = [f"refund reason: {context.refund_reason.strip()}"]
-    parts.append(f"refund amount: {context.refund_amount}")
+
+def _is_gibberish_token(word: str) -> bool:
+    """Return True for keyboard-row mashes, char repeats, or unpronounceable consonant runs."""
+    if _KEYBOARD_MASH_RE.search(word) or _REPEATED_CHAR_RE.search(word):
+        return True
+    if len(word) >= 3 and not _VOWEL_RE.search(word):
+        return True
+    if _CONSONANT_CLUSTER_RE.search(word):
+        return True
+    return False
+
+
+def _is_vague_or_meaningless_claim(context: AgentContext) -> bool:
+    """Return True when refund_reason/customer_message lacks actionable return substance."""
+    claim_parts = [context.refund_reason.strip()]
+    if context.customer_message and context.customer_message.strip():
+        claim_parts.append(context.customer_message.strip())
+    combined = " ".join(claim_parts)
+    words = [w.lower() for w in _WORD_RE.findall(combined)]
+    if len(words) < 2:
+        return True
+    meaningful = {
+        w for w in words if w not in _GENERIC_CLAIM_WORDS and not _is_gibberish_token(w)
+    }
+    if len(meaningful) < 2:
+        return True
+    # Reject single repeated token / trivial single short word reason lacking detail.
+    reason_words = [w.lower() for w in _WORD_RE.findall(context.refund_reason)]
+    if len(reason_words) == 1 and (
+        len(reason_words[0]) < 5 or _is_gibberish_token(reason_words[0])
+    ):
+        return True
+    return False
+
+
+def build_policy_query(context: AgentContext) -> str:
+    """Build a grounded search query from actual customer claim and evidence context.
+
+    Avoids injecting synthetic label boilerplate (such as 'refund reason:' or 'refund amount:')
+    that can inflate dense semantic similarity for nonsensical or off-topic inputs.
+    """
+
+    parts: list[str] = [context.refund_reason.strip()]
 
     if context.customer_message and context.customer_message.strip():
-        parts.append(f"customer details: {context.customer_message.strip()[:300]}")
+        parts.append(context.customer_message.strip()[:300])
 
     evidence = context.submitted_evidence
     if evidence is not None:
         if evidence.item_category:
-            parts.append(f"item category: {evidence.item_category.strip()}")
+            parts.append(evidence.item_category.strip())
         if evidence.is_final_sale is True:
             parts.append("final sale item")
         if evidence.days_since_delivery is not None:
@@ -98,7 +207,8 @@ def _is_damage_or_seller_claim(context: AgentContext) -> bool:
     text = context.refund_reason.lower()
     if context.customer_message:
         text = f"{text} {context.customer_message.lower()}"
-    return any(keyword in text for keyword in _DAMAGE_DEFECT_KEYWORDS)
+    cleaned = _NEGATED_DAMAGE_RE.sub(" ", text)
+    return bool(_DAMAGE_DEFECT_RE.search(cleaned))
 
 
 def _matches_excluded_category(context: AgentContext) -> str | None:
@@ -145,6 +255,61 @@ class PolicyRAGAgent(BaseRefundAgent):
             collection_name=self._collection_name,
             embedding_provider=self._embedding_provider,
         )
+
+        # Ensure evidence-padded queries cannot mask an ungrounded/nonsensical customer claim.
+        claim_text = " ".join(
+            part
+            for part in (
+                context.refund_reason.strip(),
+                context.customer_message.strip()[:300]
+                if context.customer_message and context.customer_message.strip()
+                else "",
+            )
+            if part
+        )
+        if (
+            analysis.status == "supported"
+            and query != claim_text
+            and not _matches_excluded_category(context)
+            and not (context.submitted_evidence and context.submitted_evidence.is_final_sale is True)
+            and not (
+                _is_damage_or_seller_claim(context)
+                and not _is_vague_or_meaningless_claim(context)
+            )
+        ):
+            claim_check = analyze_policy_query(
+                query=claim_text,
+                top_k=self._top_k,
+                min_similarity=self._min_similarity,
+                vector_store=self._vector_store,
+                persist_directory=self._persist_directory,
+                collection_name=self._collection_name,
+                embedding_provider=self._embedding_provider,
+            )
+            if claim_check.status == "retrieval_error":
+                analysis = claim_check
+            elif claim_check.status == "insufficient_evidence" or claim_check.insufficient_evidence:
+                return PolicyAgentResult(
+                    agent_name="policy_rag",
+                    status="insufficient_evidence",
+                    policy_outcome="insufficient_evidence",
+                    policy_compliant=None,
+                    policy_analysis=claim_check,
+                    cited_policy_ids=[],
+                    cited_chunk_ids=[],
+                    preserves_window_distinction=False,
+                    reasoning=(
+                        "Refund reason did not match relevant refund policy evidence above the "
+                        "minimum similarity threshold; human review is required."
+                    ),
+                    confidence=0.0,
+                    risk_signals=["irrelevant_or_unrecognized_refund_reason"],
+                    findings={"query": query, "claim_query": claim_text},
+                    error=None,
+                    requires_human_review=True,
+                    can_auto_approve=False,
+                    can_execute_refund=False,
+                )
 
         cited_policy_ids = sorted({ref.policy_id for ref in analysis.policy_references})
         cited_chunk_ids = [ref.chunk_id for ref in analysis.policy_references]
@@ -426,6 +591,29 @@ class PolicyRAGAgent(BaseRefundAgent):
                     can_auto_approve=False,
                     can_execute_refund=False,
                 )
+
+        if _is_vague_or_meaningless_claim(context):
+            return PolicyAgentResult(
+                agent_name="policy_rag",
+                status="insufficient_evidence",
+                policy_outcome="insufficient_evidence",
+                policy_compliant=None,
+                policy_analysis=analysis,
+                cited_policy_ids=cited_policy_ids,
+                cited_chunk_ids=cited_chunk_ids,
+                preserves_window_distinction=preserves_window_distinction,
+                reasoning=(
+                    "Refund reason lacks sufficient specific return/condition detail to support "
+                    "policy eligibility; authorized manual review or clarification is required."
+                ),
+                confidence=0.0,
+                risk_signals=["vague_or_meaningless_refund_reason"],
+                findings=findings_payload,
+                error=None,
+                requires_human_review=True,
+                can_auto_approve=False,
+                can_execute_refund=False,
+            )
 
         return PolicyAgentResult(
             agent_name="policy_rag",

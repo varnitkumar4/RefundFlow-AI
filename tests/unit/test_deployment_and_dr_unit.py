@@ -21,6 +21,8 @@ from src.database.schema_guard import (
     get_expected_alembic_heads,
     verify_database_schema_compatibility,
 )
+from src.config.settings import settings
+from src.rag.embeddings import MockEmbeddingProvider
 from src.rag.vector_store import get_policy_collection_stats
 
 
@@ -258,6 +260,7 @@ def test_chroma_idempotent_rebuild_and_corrupted_store_recovery(tmp_path):
     stats = get_policy_collection_stats(
         persist_directory=corrupt_dir,
         collection_name=collection,
+        embedding_provider=MockEmbeddingProvider(dimension=settings.RAG_EMBEDDING_DIMENSION),
     )
     assert stats.total_chunks == 31
     assert len(list(tmp_path.glob("chroma_corrupt.backup.*"))) == 1

@@ -250,15 +250,33 @@ def _resolve_default_embedding_provider() -> Any | None:
         raise ValueError(
             f"Unsupported RAG_EMBEDDING_PROVIDER '{selected}'. Supported providers: mock, huggingface"
         )
-    return create_embedding_provider(
+    raw_dim = _get_env_or_setting("RAG_EMBEDDING_DIMENSION")
+    if raw_dim:
+        try:
+            configured_dim = int(raw_dim)
+        except ValueError as exc:
+            raise ValueError(
+                f"RAG_EMBEDDING_DIMENSION must be a positive integer, got '{raw_dim}'"
+            ) from exc
+    else:
+        configured_dim = settings.RAG_EMBEDDING_DIMENSION
+    if configured_dim <= 0:
+        raise ValueError(
+            f"RAG_EMBEDDING_DIMENSION must be a positive integer, got {configured_dim}"
+        )
+    provider = create_embedding_provider(
         provider_name=selected,
         model_name=_get_env_or_setting("RAG_EMBEDDING_MODEL") or settings.RAG_EMBEDDING_MODEL,
-        dimension=int(_get_env_or_setting("RAG_EMBEDDING_DIMENSION") or settings.RAG_EMBEDDING_DIMENSION)
-        if selected == "mock"
-        else None,
+        dimension=configured_dim if selected == "mock" else None,
         local_model_path=_get_env_or_setting("RAG_LOCAL_MODEL_PATH") or settings.RAG_LOCAL_MODEL_PATH,
         cache_dir=_get_env_or_setting("RAG_HF_CACHE_DIR") or settings.RAG_HF_CACHE_DIR,
     )
+    if selected == "huggingface" and provider.dimension != configured_dim:
+        raise ValueError(
+            f"RAG_EMBEDDING_DIMENSION ({configured_dim}) does not match loaded Hugging Face "
+            f"model dimension ({provider.dimension})"
+        )
+    return provider
 
 
 def _ensure_policy_collection_indexed(

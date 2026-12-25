@@ -308,3 +308,134 @@ def test_sample_policy_documents_unchanged():
         "POL-EVD-004",
         "POL-RET-002",
     ]
+
+
+def test_scoped_same_version_exclusion_coexists_while_genuine_conflicts_still_flagged(
+    tmp_path: Path,
+):
+    """POL-RET-002 Section 2 + Section 4 do not false-conflict; cross-policy & direct contradictions still flag."""
+    provider = MockEmbeddingProvider(dimension=128)
+
+    # 1. POL-RET-002 Section 2 (standard baseline) + Section 4 (excluded categories) same policy & version
+    ret_docs = [
+        d for d in load_policy_documents(DEFAULT_POLICIES_DIR) if d.policy_id == "POL-RET-002"
+    ]
+    from src.rag.text_chunker import chunk_policy_documents
+
+    ret_chunks = chunk_policy_documents(ret_docs, chunk_size=700, chunk_overlap=100)
+    coexist_dir = tmp_path / "pol_ret_coexist"
+    index_policy_chunks(
+        ret_chunks,
+        persist_directory=coexist_dir,
+        collection_name="pol_ret_coexist_col",
+        embedding_provider=provider,
+    )
+    res_coexist = analyze_policy_query(
+        "Changed mind on gift card excluded from standard returns",
+        top_k=5,
+        min_similarity=0.1,
+        persist_directory=coexist_dir,
+        collection_name="pol_ret_coexist_col",
+        embedding_provider=provider,
+    )
+    assert res_coexist.status == "supported"
+    assert not any(c.conflict_type == "contradictory_policy_statements" for c in res_coexist.conflicts)
+    assert any("gift cards" in e.content.lower() for e in res_coexist.supporting_evidence)
+    assert res_coexist.can_auto_approve is False
+    assert res_coexist.can_execute_refund is False
+
+    # 2. Cross-policy contradiction (POL-A vs POL-B) still triggers contradictory_policy_statements
+    cross_dir = tmp_path / "cross_policy_conflict"
+    index_policy_chunks(
+        [
+            PolicyChunk(
+                chunk_id="CROSS_1",
+                content="Gift cards are excluded from standard returns under Policy A.",
+                source_filename="pol_a.md",
+                policy_id="POL-A-001",
+                version="1.0",
+                effective_date="2026-01-01",
+                document_title="Policy A",
+                section_title="Gift Card Exclusions",
+                heading_hierarchy=["Policy A", "Gift Card Exclusions"],
+                chunk_index=0,
+                section_chunk_index=0,
+                char_count=62,
+            ),
+            PolicyChunk(
+                chunk_id="CROSS_2",
+                content="Gift cards qualify for a full standard refund under Policy B.",
+                source_filename="pol_b.md",
+                policy_id="POL-B-001",
+                version="1.0",
+                effective_date="2026-01-01",
+                document_title="Policy B",
+                section_title="Standard Return Rules",
+                heading_hierarchy=["Policy B", "Standard Return Rules"],
+                chunk_index=0,
+                section_chunk_index=0,
+                char_count=61,
+            ),
+        ],
+        persist_directory=cross_dir,
+        collection_name="cross_conflict_col",
+        embedding_provider=provider,
+    )
+    res_cross = analyze_policy_query(
+        "gift cards standard returns refund",
+        top_k=5,
+        min_similarity=0.1,
+        persist_directory=cross_dir,
+        collection_name="cross_conflict_col",
+        embedding_provider=provider,
+    )
+    assert res_cross.status == "manual_review_required"
+    assert any(c.conflict_type == "contradictory_policy_statements" for c in res_cross.conflicts)
+
+    # 3. Direct same-policy same-version contradiction (not standard-baseline vs carve-out) still flags
+    direct_dir = tmp_path / "direct_same_ver_conflict"
+    index_policy_chunks(
+        [
+            PolicyChunk(
+                chunk_id="DIR_1",
+                content="Opened electronics are strictly non-refundable regardless of condition.",
+                source_filename="pol_c.md",
+                policy_id="POL-C-001",
+                version="1.0",
+                effective_date="2026-01-01",
+                document_title="Policy C",
+                section_title="Electronics Rule One",
+                heading_hierarchy=["Policy C", "Electronics Rule One"],
+                chunk_index=0,
+                section_chunk_index=0,
+                char_count=71,
+            ),
+            PolicyChunk(
+                chunk_id="DIR_2",
+                content="Opened electronics are always refundable within 30 calendar days.",
+                source_filename="pol_c.md",
+                policy_id="POL-C-001",
+                version="1.0",
+                effective_date="2026-01-01",
+                document_title="Policy C",
+                section_title="Electronics Rule Two",
+                heading_hierarchy=["Policy C", "Electronics Rule Two"],
+                chunk_index=1,
+                section_chunk_index=0,
+                char_count=65,
+            ),
+        ],
+        persist_directory=direct_dir,
+        collection_name="direct_conflict_col",
+        embedding_provider=provider,
+    )
+    res_direct = analyze_policy_query(
+        "opened electronics refundable",
+        top_k=5,
+        min_similarity=0.1,
+        persist_directory=direct_dir,
+        collection_name="direct_conflict_col",
+        embedding_provider=provider,
+    )
+    assert res_direct.status == "manual_review_required"
+    assert any(c.conflict_type == "contradictory_policy_statements" for c in res_direct.conflicts)

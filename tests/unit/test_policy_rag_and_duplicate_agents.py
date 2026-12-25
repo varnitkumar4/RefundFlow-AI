@@ -333,3 +333,171 @@ def test_agents_integrate_with_base_and_aggregator(tmp_path: Path, monkeypatch):
     assert agg.incomplete_analysis is True
     assert agg.can_auto_approve is False
     assert agg.can_execute_refund is False
+
+
+def test_meaningless_and_irrelevant_refund_queries_never_become_eligible(tmp_path: Path):
+    """Regression test for Bug 2 & claim hardening: isolated temp HF store (never empty)."""
+    from src.agents import build_policy_query
+    from src.agents.policy_rag_agent import _is_damage_or_seller_claim
+    from src.rag import (
+        DEFAULT_POLICIES_DIR,
+        HuggingFaceEmbeddingProvider,
+        chunk_policy_documents,
+        index_policy_chunks,
+        load_policy_documents,
+    )
+
+    hf_provider = HuggingFaceEmbeddingProvider(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        local_files_only=True,
+    )
+    try:
+        assert hf_provider.dimension == 384
+    except RuntimeError as exc:
+        pytest.skip(f"Local Hugging Face model unavailable offline: {exc}")
+
+    docs = load_policy_documents(DEFAULT_POLICIES_DIR)
+    chunks = chunk_policy_documents(docs, chunk_size=700, chunk_overlap=100)
+    hf_dir = tmp_path / "hf_unit_chroma"
+    index_policy_chunks(
+        chunks,
+        persist_directory=hf_dir,
+        collection_name="hf_unit_policies",
+        embedding_provider=hf_provider,
+    )
+    hf_store = PolicyVectorStore(
+        persist_directory=hf_dir,
+        collection_name="hf_unit_policies",
+        embedding_provider=hf_provider,
+    )
+    assert hf_store.get_stats().total_chunks == 31
+
+    # 1. Word-boundary & compound negation safety for _is_damage_or_seller_claim()
+    for non_damage_reason in (
+        "Returning undamaged item in unopened box",
+        "Item arrived with no damage, changed mind",
+        "Item is not damaged, just ordered wrong size by mistake",
+        "Item is not damaged or defective, simply unwanted",
+        "Delivered without any damage, requesting standard return",
+    ):
+        assert (
+            _is_damage_or_seller_claim(
+                AgentContext(
+                    order_id=9,
+                    transaction_id=19,
+                    refund_amount=Decimal("25.00"),
+                    refund_reason=non_damage_reason,
+                )
+            )
+            is False
+        ), f"Should NOT classify as damage claim: {non_damage_reason}"
+
+    for valid_damage_reason in (
+        "Wrong item shipped due to seller error",
+        "Damaged ceramic bowl arrived cracked inside crushed box",
+        "Outer carton not damaged, but lamp inside arrived broken",
+        "Product is defective and will not power on",
+    ):
+        assert (
+            _is_damage_or_seller_claim(
+                AgentContext(
+                    order_id=9,
+                    transaction_id=19,
+                    refund_amount=Decimal("25.00"),
+                    refund_reason=valid_damage_reason,
+                )
+            )
+            is True
+        ), f"Should classify as damage/seller claim: {valid_damage_reason}"
+
+    # Legitimate damage claim with photos still succeeds grounded in POL-DMG-003 (and requires HITL)
+    legit_dmg = run_policy_rag_agent(
+        AgentContext(
+            order_id=9,
+            transaction_id=19,
+            refund_amount=Decimal("25.00"),
+            refund_reason="Damaged ceramic lamp arrived cracked inside crushed shipping box",
+            submitted_evidence=SubmittedEvidenceMetadata(
+                has_photos=True,
+                photo_descriptions=("cracked ceramic lamp base inside crushed box",),
+                has_packaging_evidence=True,
+                days_since_delivery=2,
+                days_since_issue_reported=1,
+                evidence_matches_order=True,
+            ),
+        ),
+        vector_store=hf_store,
+    )
+    assert legit_dmg.status == "completed"
+    assert legit_dmg.policy_outcome == "eligible_per_policy"
+    assert "POL-DMG-003" in legit_dmg.cited_policy_ids
+    assert legit_dmg.requires_human_review is True
+    assert legit_dmg.can_auto_approve is False
+    assert legit_dmg.can_execute_refund is False
+
+    # 2. build_policy_query must not inject synthetic "refund reason:" / "refund amount:" boilerplate
+    gibberish_ctx = AgentContext(
+        order_id=10,
+        transaction_id=20,
+        refund_amount=Decimal("25.00"),
+        refund_reason="zxqplm blargle flibbertigibbet quantum",
+    )
+    built = build_policy_query(gibberish_ctx)
+    assert "refund reason:" not in built.lower()
+    assert "refund amount:" not in built.lower()
+
+    # 3. Gibberish, off-domain, damaged+gibberish, and stopword-padded vague claims NEVER become eligible
+    bad_contexts = [
+        gibberish_ctx,
+        AgentContext(
+            order_id=11,
+            transaction_id=21,
+            refund_amount=Decimal("25.00"),
+            refund_reason="How to bake chocolate chip cookies at home",
+        ),
+        AgentContext(
+            order_id=12,
+            transaction_id=22,
+            refund_amount=Decimal("25.00"),
+            refund_reason="zxqplm blargle flibbertigibbet quantum",
+            submitted_evidence=SubmittedEvidenceMetadata(
+                days_since_delivery=5,
+                has_packaging_evidence=True,
+                evidence_matches_order=True,
+            ),
+        ),
+        AgentContext(
+            order_id=13,
+            transaction_id=23,
+            refund_amount=Decimal("25.00"),
+            refund_reason="refund item",
+            submitted_evidence=SubmittedEvidenceMetadata(days_since_delivery=5),
+        ),
+        AgentContext(
+            order_id=14,
+            transaction_id=24,
+            refund_amount=Decimal("25.00"),
+            refund_reason="damaged asdfg qwert",
+            submitted_evidence=SubmittedEvidenceMetadata(
+                has_photos=True,
+                photo_descriptions=("blurred photo",),
+                days_since_delivery=2,
+                days_since_issue_reported=1,
+            ),
+        ),
+        AgentContext(
+            order_id=15,
+            transaction_id=25,
+            refund_amount=Decimal("25.00"),
+            refund_reason="I want refund on it",
+            submitted_evidence=SubmittedEvidenceMetadata(days_since_delivery=5),
+        ),
+    ]
+    for bad_ctx in bad_contexts:
+        res = run_policy_rag_agent(bad_ctx, vector_store=hf_store)
+        assert res.policy_outcome != "eligible_per_policy"
+        assert res.policy_compliant is None
+        assert res.status == "insufficient_evidence"
+        assert res.requires_human_review is True
+        assert res.can_auto_approve is False
+        assert res.can_execute_refund is False

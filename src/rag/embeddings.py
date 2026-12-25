@@ -1,8 +1,9 @@
 import hashlib
 import math
-import re
-from collections.abc import Callable, Sequence
 from pathlib import Path
+import re
+import threading
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from src.config.settings import settings
@@ -11,6 +12,8 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+_HF_MODEL_CACHE: dict[tuple[str, str | None, bool], Any] = {}
+_HF_MODEL_CACHE_LOCK = threading.Lock()
 
 
 class EmbeddingProvider(Protocol):
@@ -205,7 +208,9 @@ class HuggingFaceEmbeddingProvider:
         if self._configured_dimension is not None:
             return self._configured_dimension
         model = self._get_or_load_model()
-        inferred = getattr(model, "get_sentence_embedding_dimension", None)
+        inferred = getattr(model, "get_embedding_dimension", None) or getattr(
+            model, "get_sentence_embedding_dimension", None
+        )
         if callable(inferred):
             dim = int(inferred())
             if dim > 0:
@@ -243,19 +248,28 @@ class HuggingFaceEmbeddingProvider:
                 "before selecting the 'huggingface' embedding provider."
             ) from exc
 
-        try:
-            kwargs: dict[str, Any] = {"local_files_only": self.local_files_only}
-            if self.cache_dir is not None:
-                kwargs["cache_folder"] = self.cache_dir
-            self._model = SentenceTransformer(model_target, **kwargs)
-            logger.info("Loaded local Hugging Face embedding model '%s'", model_target)
-            return self._model
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to load local Hugging Face model '{model_target}' "
-                f"(local_files_only={self.local_files_only}): {exc}. "
-                "Ensure the model is cached locally before running offline."
-            ) from exc
+        cache_key = (model_target, self.cache_dir, self.local_files_only)
+        with _HF_MODEL_CACHE_LOCK:
+            cached = _HF_MODEL_CACHE.get(cache_key)
+            if cached is not None:
+                self._model = cached
+                return self._model
+
+            try:
+                kwargs: dict[str, Any] = {"local_files_only": self.local_files_only}
+                if self.cache_dir is not None:
+                    kwargs["cache_folder"] = self.cache_dir
+                loaded = SentenceTransformer(model_target, **kwargs)
+                _HF_MODEL_CACHE[cache_key] = loaded
+                self._model = loaded
+                logger.info("Loaded local Hugging Face embedding model '%s'", model_target)
+                return self._model
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to load local Hugging Face model '{model_target}' "
+                    f"(local_files_only={self.local_files_only}): {exc}. "
+                    "Ensure the model is cached locally before running offline."
+                ) from exc
 
     @staticmethod
     def _to_float_lists(raw_vectors: Any) -> list[list[float]]:

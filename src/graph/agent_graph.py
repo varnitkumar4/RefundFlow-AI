@@ -40,10 +40,11 @@ from src.graph.state import (
     RefundAgentGraphState,
     create_initial_graph_state,
 )
+from src.config.settings import settings
 from src.rag.embeddings import EmbeddingProvider
 from src.rag.policy_retriever import DEFAULT_MIN_SIMILARITY_THRESHOLD, DEFAULT_TOP_K
 from src.rag.vector_store import PolicyVectorStore
-from src.utils.logger import get_logger
+from src.utils.logger import get_logger, sanitize_exception_message
 
 logger = get_logger(__name__)
 
@@ -94,30 +95,66 @@ class ParallelAgentExecutionResult(BaseModel):
         return self
 
 
+class _UnavailableSharedVectorStore:
+    """Fail-closed shared vector store sentinel returned when shared pre-init fails.
+
+    Ensures `PolicyRAGAgent` and `EvidenceVerificationAgent` receive a non-None
+    `vector_store` handle so neither agent falls back to independently calling
+    `PolicyVectorStore()` / `chromadb.PersistentClient()` across parallel nodes.
+    """
+
+    def __init__(self, collection_name: str, error_type: str, error_message: str) -> None:
+        self.collection_name = collection_name
+        self._error_type = error_type
+        self._error_message = error_message
+
+    def _raise_unavailable(self) -> None:
+        raise RuntimeError(
+            f"Shared PolicyVectorStore initialization failed ({self._error_type}): "
+            f"{self._error_message}"
+        )
+
+    def get_stats(self) -> Any:
+        self._raise_unavailable()
+
+    def search(self, *args: Any, **kwargs: Any) -> Any:
+        self._raise_unavailable()
+
+
 def _resolve_shared_vector_store(
     vector_store: PolicyVectorStore | None,
     persist_directory: str | Path | None,
     collection_name: str | None,
     embedding_provider: EmbeddingProvider | None,
     needs_rag: bool,
-) -> PolicyVectorStore | None:
+) -> Any | None:
     if not needs_rag:
         return vector_store
     if vector_store is not None:
         return vector_store
-    if (
-        persist_directory is not None
-        or collection_name is not None
-        or embedding_provider is not None
-    ):
-        # Initialize one read-only PolicyVectorStore up front so parallel RAG nodes do not
-        # concurrently initialize the same Chroma collection directory.
+    # Always pre-initialize one shared PolicyVectorStore up front so parallel RAG nodes
+    # (policy_retrieval_node & evidence_verification_node) never concurrently initialize
+    # ChromaDB PersistentClient or duplicate-load Hugging Face weights.
+    try:
         return PolicyVectorStore(
             persist_directory=persist_directory,
             collection_name=collection_name,
             embedding_provider=embedding_provider,
         )
-    return None
+    except Exception as exc:
+        resolved_col = (collection_name or settings.CHROMA_POLICY_COLLECTION).strip() or "unknown"
+        safe_msg = sanitize_exception_message(exc, max_length=200)
+        logger.error(
+            "Shared PolicyVectorStore initialization failed (%s); wiring fail-closed shared sentinel "
+            "for collection '%s' so parallel RAG agents do not independently initialize ChromaDB.",
+            type(exc).__name__,
+            resolved_col,
+        )
+        return _UnavailableSharedVectorStore(
+            collection_name=resolved_col,
+            error_type=type(exc).__name__,
+            error_message=safe_msg,
+        )
 
 
 def build_agent_graph(

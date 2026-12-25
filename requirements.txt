@@ -17,6 +17,7 @@ alembic==1.20.1
 # RAG and Vector Database
 chromadb==1.5.9
 langchain-chroma==1.2.0
+sentence-transformers==6.3.0
 
 # Environment Configuration
 python-dotenv==1.2.4

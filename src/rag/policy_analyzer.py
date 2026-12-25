@@ -105,6 +105,31 @@ def _extract_verbatim_quotation(content: str, query_tokens: set[str]) -> str:
     return best_line[:400]
 
 
+def _is_scoped_standard_vs_exclusion_pair(
+    prohibitive_chunk: PolicyEvidenceChunk,
+    permissive_chunk: PolicyEvidenceChunk,
+) -> bool:
+    """Return True when both chunks share an active policy_id+version and pair a general
+    baseline standard-return rule against an explicit standard-return exclusion carve-out."""
+
+    if not prohibitive_chunk.policy_id or prohibitive_chunk.policy_id != permissive_chunk.policy_id:
+        return False
+    if not prohibitive_chunk.version or prohibitive_chunk.version != permissive_chunk.version:
+        return False
+
+    p_lower = prohibitive_chunk.content.lower()
+    a_lower = permissive_chunk.content.lower()
+    is_standard_baseline = "qualify for a full standard refund" in a_lower or (
+        "standard return" in permissive_chunk.section_title.lower()
+        and "generally" in a_lower
+    )
+    is_exclusion_carve_out = (
+        "excluded from standard returns" in p_lower
+        or "non-refundable under standard return conditions" in p_lower
+    )
+    return is_standard_baseline and is_exclusion_carve_out
+
+
 def _detect_conflicts(valid_chunks: list[PolicyEvidenceChunk]) -> list[PolicyConflict]:
     """Detect policy version conflicts and contradictory statements across retrieved chunks."""
 
@@ -176,6 +201,8 @@ def _detect_conflicts(valid_chunks: list[PolicyEvidenceChunk]) -> list[PolicyCon
             }
             for a_chunk in permissive_chunks:
                 if p_chunk.chunk_id == a_chunk.chunk_id:
+                    continue
+                if _is_scoped_standard_vs_exclusion_pair(p_chunk, a_chunk):
                     continue
                 a_tokens = set(_WORD_PATTERN.findall(a_chunk.content.lower()))
                 shared = p_tokens & a_tokens
