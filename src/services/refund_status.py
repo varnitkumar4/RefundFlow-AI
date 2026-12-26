@@ -90,9 +90,11 @@ def transition_refund_status(
         raise ValueError(f"Unknown target refund status '{target_status}'")
 
     try:
+        query = db.query(RefundRequest)
+        if isinstance(db, Session):
+            query = query.populate_existing()
         refund = (
-            db.query(RefundRequest)
-            .filter(RefundRequest.refund_id == refund_id)
+            query.filter(RefundRequest.refund_id == refund_id)
             .with_for_update()
             .first()
         )

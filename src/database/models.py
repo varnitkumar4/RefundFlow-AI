@@ -58,7 +58,7 @@ class Order(Base):
     )
 
     total_amount: Mapped[Decimal] = mapped_column(
-        Numeric(10, 2),
+        Numeric(12, 3),
         nullable=False
     )
 
@@ -80,8 +80,13 @@ class PaymentTransaction(Base):
     )
 
     payment_amount: Mapped[Decimal] = mapped_column(
-        Numeric(10, 2),
+        Numeric(12, 3),
         nullable=False
+    )
+
+    currency: Mapped[str | None] = mapped_column(
+        String(3),
+        nullable=True,
     )
 
     payment_status: Mapped[str] = mapped_column(
@@ -92,6 +97,18 @@ class PaymentTransaction(Base):
     payment_method: Mapped[str] = mapped_column(
         String(50),
         nullable=False
+    )
+
+    provider_payment_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+
+    payment_provider: Mapped[str | None] = mapped_column(
+        String(40),
+        nullable=True,
     )
 
 
@@ -126,7 +143,7 @@ class RefundRequest(Base):
     )
 
     refund_amount: Mapped[Decimal] = mapped_column(
-        Numeric(10, 2),
+        Numeric(12, 3),
         nullable=False
     )
 
@@ -222,6 +239,17 @@ class PaymentAttempt(Base):
     failure_reason: Mapped[str | None] = mapped_column(
         String(500),
         nullable=True
+    )
+
+    gateway_reference: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
+    )
+
+    provider_name: Mapped[str | None] = mapped_column(
+        String(40),
+        nullable=True,
     )
 
 
@@ -696,4 +724,43 @@ class OperationalAlertRecord(Base):
     last_error: Mapped[str | None] = mapped_column(
         String(300),
         nullable=True,
+    )
+
+
+class WebhookEventRecord(Base):
+    """Durable deduplication ledger for inbound provider webhook events (e.g., Razorpay)."""
+
+    __tablename__ = "webhook_events"
+
+    provider: Mapped[str] = mapped_column(
+        String(40),
+        primary_key=True,
+    )
+
+    event_id: Mapped[str] = mapped_column(
+        String(160),
+        primary_key=True,
+    )
+
+    event_type: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        index=True,
+    )
+
+    payload_sha256: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    refund_id: Mapped[int | None] = mapped_column(
+        ForeignKey("refund_requests.refund_id"),
+        nullable=True,
+        index=True,
+    )
+
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
     )

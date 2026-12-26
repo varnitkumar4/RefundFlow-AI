@@ -234,6 +234,7 @@ def _seed_order(
     amount: Decimal,
     created_customers: list[int] | None = None,
     created_orders: list[int] | None = None,
+    currency: str | None = None,
 ):
     order = create_order(
         db,
@@ -248,6 +249,7 @@ def _seed_order(
             payment_amount=amount,
             payment_method="card",
             payment_status="completed",
+            currency=currency,
         ),
     )
     db.commit()
@@ -1513,7 +1515,13 @@ def test_acceptance_scenarios_15_to_20_finance_auth_and_outages(db, tmp_path):
             CustomerCreate(name="Outage Test Customer", email=f"outage.{uuid.uuid4().hex[:6]}@example.com"),
         )
         created_customers.append(cust.customer_id)
-        order_gw, pay_gw = _seed_order(db, cust.customer_id, Decimal("85.00"), created_orders=created_orders)
+        order_gw, pay_gw = _seed_order(
+            db,
+            cust.customer_id,
+            Decimal("85.00"),
+            created_orders=created_orders,
+            currency="INR",
+        )
 
         auth = DevTokenAuthenticator(
             {

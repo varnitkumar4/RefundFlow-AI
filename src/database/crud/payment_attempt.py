@@ -58,11 +58,33 @@ def create_payment_attempt(
     if failure_reason is not None and len(failure_reason) > 500:
         raise ValueError("Failure reason must not exceed 500 characters")
 
+    gateway_reference = (
+        attempt_data.gateway_reference.strip()
+        if attempt_data.gateway_reference is not None
+        else None
+    )
+    if gateway_reference == "":
+        gateway_reference = None
+    if gateway_reference is not None and len(gateway_reference) > 128:
+        raise ValueError("Gateway reference must not exceed 128 characters")
+
+    provider_name = (
+        attempt_data.provider_name.strip().lower()
+        if attempt_data.provider_name is not None
+        else None
+    )
+    if provider_name == "":
+        provider_name = None
+    if provider_name is not None and len(provider_name) > 40:
+        raise ValueError("Provider name must not exceed 40 characters")
+
     attempt = PaymentAttempt(
         refund_id=attempt_data.refund_id,
         attempt_number=attempt_data.attempt_number,
         attempt_status=normalized_status,
         failure_reason=failure_reason,
+        gateway_reference=gateway_reference,
+        provider_name=provider_name,
     )
 
     try:
@@ -129,6 +151,8 @@ def update_payment_attempt_status(
     attempt_id: int,
     attempt_status: str,
     failure_reason: str | None = None,
+    gateway_reference: str | None = None,
+    provider_name: str | None = None,
 ) -> PaymentAttempt | None:
     """Update the status of an existing payment attempt while preserving failure history."""
 
@@ -155,6 +179,20 @@ def update_payment_attempt_status(
             attempt.failure_reason = combined
         elif cleaned_reason:
             attempt.failure_reason = cleaned_reason
+
+    if gateway_reference is not None:
+        cleaned_ref = gateway_reference.strip()
+        if len(cleaned_ref) > 128:
+            raise ValueError("Gateway reference must not exceed 128 characters")
+        if cleaned_ref:
+            attempt.gateway_reference = cleaned_ref
+
+    if provider_name is not None:
+        cleaned_provider = provider_name.strip().lower()
+        if len(cleaned_provider) > 40:
+            raise ValueError("Provider name must not exceed 40 characters")
+        if cleaned_provider:
+            attempt.provider_name = cleaned_provider
 
     attempt.attempt_status = normalized_status
 

@@ -1811,6 +1811,7 @@ def make_manual_reconciliation_node(
     default_session_factory: Callable[[], Session] | None = SessionLocal,
     default_authorizer: ReviewerAuthorizer | None = None,
     default_email_provider: NotificationProvider | None = None,
+    default_gateway: PaymentGateway | None = None,
 ) -> Callable[[RefundWorkflowState, RunnableConfig], dict[str, Any]]:
     """Stage 7: Pause via interrupt() for authorized finance reconciliation & escalation."""
 
@@ -1855,6 +1856,11 @@ def make_manual_reconciliation_node(
             runtime_ctx.email_provider
             if runtime_ctx is not None and runtime_ctx.email_provider is not None
             else default_email_provider
+        )
+        gateway = (
+            runtime_ctx.gateway
+            if runtime_ctx is not None and runtime_ctx.gateway is not None
+            else default_gateway
         )
 
         if isinstance(raw_action, dict):
@@ -1967,6 +1973,7 @@ def make_manual_reconciliation_node(
                     gateway_reference=payload.gateway_reference,
                     notes=payload.note,
                     authorizer=authorizer,
+                    gateway=gateway,
                 )
                 return {
                     "reconciliation_case": updated_case,
@@ -2051,6 +2058,7 @@ def make_manual_reconciliation_node(
                 ),
                 authorizer=authorizer,
                 approval_authorizer=approval_authorizer,
+                gateway=gateway,
             )
         except SQLAlchemyError:
             logger.exception("Database error in manual_reconciliation_node for case %s", case_id)

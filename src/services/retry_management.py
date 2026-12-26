@@ -24,6 +24,7 @@ from src.services.audit_service import (
 from src.services.idempotency_service import check_execution_idempotency
 from src.services.payment_gateway import (
     EVENT_PAYMENT_EXECUTION_ERROR,
+    MissingPaymentCurrencyError,
     PaymentExecutionResult,
     PaymentGateway,
     execute_refund_payment,
@@ -356,14 +357,43 @@ def process_refund_with_retry(
             )
 
         # 8. Execute exactly one attempt via existing execute_refund_payment().
-        exec_res = execute_refund_payment(
-            db,
-            refund_id=refund_id,
-            authorizer=authorizer,
-            gateway=gateway,
-            actor_id=actor_id,
-            expected_attempt_number=expected_attempt,
-        )
+        try:
+            exec_res = execute_refund_payment(
+                db,
+                refund_id=refund_id,
+                authorizer=authorizer,
+                gateway=gateway,
+                actor_id=actor_id,
+                expected_attempt_number=expected_attempt,
+            )
+        except MissingPaymentCurrencyError as exc:
+            final_status = _route_to_manual_reconciliation(
+                db,
+                refund_id=refund_id,
+                current_status=current_status,
+                authorizer=authorizer,
+                reason="Live PaymentTransaction missing stored currency; manual resolution required",
+            )
+            record_audit_event(
+                db,
+                event_type=EVENT_MANUAL_RECONCILIATION_REQUIRED,
+                description=(
+                    f"Refund {refund_id} routed to manual reconciliation: live PaymentTransaction lacks stored currency"
+                ),
+                refund_id=refund_id,
+            )
+            return RetryManagementResult(
+                refund_id=refund_id,
+                attempts_used=attempts_used,
+                maximum_attempts=MAX_PAYMENT_ATTEMPTS,
+                next_attempt_number=None,
+                retry_status="manual_reconciliation_required",
+                refund_status=final_status,
+                execution_result=None,
+                requires_manual_reconciliation=True,
+                failure_reason=str(exc),
+                message=str(exc),
+            )
 
         if exec_res.execution_status == "succeeded":
             return RetryManagementResult(

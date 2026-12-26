@@ -7,6 +7,7 @@ from src.database.crud.order import get_order_by_id
 from src.database.crud.payment import get_payment_by_id
 from src.database.models import HumanApproval, RefundRequest
 from src.schemas.refund import RefundRequestCreate
+from src.utils.currency import normalize_and_validate_currency, validate_decimal_amount_precision
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -41,6 +42,17 @@ def create_refund(
     if refund_data.refund_amount > payment.payment_amount:
         raise ValueError(
             f"Refund amount {refund_data.refund_amount} exceeds payment amount {payment.payment_amount}"
+        )
+
+    payment_curr_raw = getattr(payment, "currency", None)
+    if isinstance(payment_curr_raw, str) and payment_curr_raw.strip():
+        clean_pay_curr = normalize_and_validate_currency(
+            payment_curr_raw, allow_none=False, field_name="payment.currency"
+        )
+        validate_decimal_amount_precision(
+            refund_data.refund_amount,
+            clean_pay_curr,
+            field_name="refund_amount",
         )
 
     existing_refund = (

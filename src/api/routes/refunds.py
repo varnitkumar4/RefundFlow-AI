@@ -1,4 +1,6 @@
 from datetime import datetime
+import hashlib
+import json
 import time
 from typing import Any
 
@@ -6,7 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 import psycopg
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.dependencies import (
@@ -15,6 +17,8 @@ from src.api.dependencies import (
     get_thread_store,
     get_workflow,
     require_customer_caller,
+    validate_razorpay_webhook_created_at,
+    verify_razorpay_webhook_signature,
     verify_webhook_hmac_signature,
 )
 from src.api.schemas import (
@@ -31,14 +35,42 @@ from src.api.schemas import (
 from src.api.thread_store import WorkflowThreadStoreProtocol
 from src.database.crud.audit import get_audit_logs_by_refund_id
 from src.database.crud.order import get_order_by_id
-from src.database.crud.payment_attempt import get_payment_attempts_by_refund_id
+from src.database.crud.payment import get_payment_by_id, get_payment_by_provider_payment_id
+from src.database.crud.payment_attempt import (
+    get_payment_attempts_by_refund_id,
+    update_payment_attempt_status,
+)
 from src.database.crud.refund import get_refund_by_id
+from src.database.models import (
+    PaymentAttempt,
+    ReconciliationCase,
+    RefundRequest,
+    WebhookEventRecord,
+)
 from src.graph.checkpointer import extract_checkpoint_ref
 from src.graph.refund_workflow import resume_evidence_collection, run_refund_workflow
 from src.graph.workflow_state import RefundWorkflowRequest
+from src.services.approval_service import verify_authorized_approval
+from src.services.audit_service import record_audit_event
+from src.services.manual_reconciliation import (
+    EVENT_GATEWAY_OUTCOME_VERIFIED,
+    EVENT_RECONCILIATION_APPROVED,
+    EVENT_RECONCILIATION_CASE_RESOLVED,
+)
 from src.services.notification_service import get_notifications_by_refund_id
 from src.services.order_verification import verify_order
-from src.utils.logger import get_logger
+from src.services.payment_gateway import (
+    EVENT_PAYMENT_EXECUTION_FAILED,
+    EVENT_PAYMENT_EXECUTION_SUCCEEDED,
+)
+from src.services.refund_status import transition_refund_status
+from src.utils.currency import (
+    DEFAULT_CURRENCY,
+    decimal_amount_to_minor_units,
+    normalize_and_validate_currency,
+)
+from src.services.refund_status import transition_refund_status
+from src.utils.logger import get_logger, sanitize_log_text
 
 logger = get_logger(__name__)
 
@@ -581,6 +613,601 @@ async def ingest_refund_webhook(
         payload=webhook_payload,
         workflow=workflow,
         thread_store=thread_store,
+    )
+
+
+def _webhook_system_authorizer(reviewer_id: str) -> bool:
+    """Authorized system actor identity for verified signed Razorpay webhook state transitions."""
+    return reviewer_id == "razorpay_webhook_verifier"
+
+
+@router.post(
+    "/webhooks/razorpay",
+    responses={
+        200: {"description": "Razorpay webhook verified and processed or deduplicated"},
+        401: {"model": APIErrorResponse},
+        422: {"model": APIErrorResponse},
+        503: {"model": APIErrorResponse},
+    },
+)
+async def ingest_razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
+    x_razorpay_event_id: str | None = Header(default=None, alias="X-Razorpay-Event-Id"),
+    db: Session = Depends(get_db),
+) -> JSONResponse:
+    """Verify Razorpay HMAC-SHA256 webhook signature on raw body, deduplicate safely, and update refund state."""
+    raw_body = await request.body()
+
+    # Always verify cryptographic HMAC-SHA256 signature BEFORE parsing JSON or headers.
+    verify_razorpay_webhook_signature(
+        raw_body=raw_body,
+        signature_header=x_razorpay_signature,
+        webhook_secret=getattr(request.app.state, "razorpay_webhook_secret", None),
+    )
+
+    try:
+        parsed_body = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail(
+                "VALIDATION_ERROR",
+                "Invalid JSON Razorpay webhook payload.",
+            ),
+        ) from exc
+
+    if not isinstance(parsed_body, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail("VALIDATION_ERROR", "Razorpay webhook body must be a JSON object."),
+        )
+
+    raw_created_at = parsed_body.get("created_at")
+    parsed_created_at: int | None = None
+    if isinstance(raw_created_at, int) and not isinstance(raw_created_at, bool):
+        parsed_created_at = raw_created_at
+    elif raw_created_at is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail("VALIDATION_ERROR", "Razorpay webhook created_at must be an integer Unix timestamp."),
+        )
+
+    validate_razorpay_webhook_created_at(
+        payload_created_at=parsed_created_at,
+    )
+
+    payload_sha256 = hashlib.sha256(raw_body).hexdigest()
+    raw_event_id = (x_razorpay_event_id or "").strip()
+    if len(raw_event_id) > 160:
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail(
+                "VALIDATION_ERROR",
+                "X-Razorpay-Event-Id exceeds maximum allowed length.",
+            ),
+        )
+    # Prefer X-Razorpay-Event-Id; fall back to deterministic raw-body SHA-256 when omitted by Razorpay.
+    clean_event_id = raw_event_id or f"sha256:{payload_sha256}"
+
+    event_type = str(parsed_body.get("event") or "").strip()
+    if not event_type:
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail("VALIDATION_ERROR", "Missing Razorpay webhook 'event' field."),
+        )
+
+    payload_obj = parsed_body.get("payload") if isinstance(parsed_body.get("payload"), dict) else {}
+    refund_wrap = payload_obj.get("refund") if isinstance(payload_obj.get("refund"), dict) else {}
+    refund_entity = refund_wrap.get("entity") if isinstance(refund_wrap.get("entity"), dict) else {}
+    payment_wrap = payload_obj.get("payment") if isinstance(payload_obj.get("payment"), dict) else {}
+    payment_entity = payment_wrap.get("entity") if isinstance(payment_wrap.get("entity"), dict) else {}
+
+    rfnd_id = str(refund_entity.get("id") or "").strip()[:128] or None
+    refund_pay_id = str(refund_entity.get("payment_id") or "").strip()[:128] or None
+    payment_entity_id = str(payment_entity.get("id") or "").strip()[:128] or None
+    if refund_pay_id and payment_entity_id and refund_pay_id != payment_entity_id:
+        db.rollback()
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail(
+                "VALIDATION_ERROR",
+                "Webhook payload.refund.entity.payment_id disagrees with payload.payment.entity.id.",
+            ),
+        )
+    pay_id = refund_pay_id or payment_entity_id
+    notes_obj = refund_entity.get("notes") if isinstance(refund_entity.get("notes"), dict) else {}
+    note_refund_id_raw = notes_obj.get("refund_id")
+    parsed_note_refund_id: int | None = None
+    if isinstance(note_refund_id_raw, int) and not isinstance(note_refund_id_raw, bool) and note_refund_id_raw > 0:
+        parsed_note_refund_id = note_refund_id_raw
+    elif isinstance(note_refund_id_raw, str) and note_refund_id_raw.strip().isdigit():
+        candidate_rid = int(note_refund_id_raw.strip())
+        if candidate_rid > 0:
+            parsed_note_refund_id = candidate_rid
+
+    def _reject_reference_mismatch(reason: str) -> HTTPException:
+        db.rollback()
+        return HTTPException(
+            status_code=422,
+            detail=_error_detail("VALIDATION_ERROR", reason),
+        )
+
+    # Non-refund events (e.g., payment.captured, order.paid) bypass refund-specific ambiguity checks
+    # and are recorded as unmatched events with durable deduplication.
+    if not event_type.startswith("refund."):
+        non_refund_event = WebhookEventRecord(
+            event_id=clean_event_id,
+            provider="razorpay",
+            event_type=event_type[:100],
+            payload_sha256=payload_sha256,
+            refund_id=None,
+        )
+        try:
+            db.add(non_refund_event)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "duplicate_ignored",
+                    "event_id": clean_event_id,
+                    "event_type": event_type,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "recorded_unmatched",
+                "event_id": clean_event_id,
+                "event_type": event_type,
+            },
+        )
+
+    def _is_explicit_legacy_mock_tx(tx_obj: Any, attempt_list: list[PaymentAttempt]) -> bool:
+        if tx_obj is None:
+            return False
+        raw_provider = getattr(tx_obj, "payment_provider", None)
+        tx_provider = raw_provider.strip().lower() if isinstance(raw_provider, str) else ""
+        att_providers = {
+            p.strip().lower()
+            for a in attempt_list
+            for p in (getattr(a, "provider_name", None),)
+            if isinstance(p, str) and p.strip()
+        }
+        raw_pid = getattr(tx_obj, "provider_payment_id", None)
+        has_pid = bool(isinstance(raw_pid, str) and raw_pid.strip())
+        return (
+            tx_provider in {"mock", "legacy"}
+            and not has_pid
+            and "razorpay" not in att_providers
+        )
+
+    matched_attempt: PaymentAttempt | None = None
+    refund_by_rfnd: RefundRequest | None = None
+    if rfnd_id:
+        matched_attempt = (
+            db.query(PaymentAttempt)
+            .filter(PaymentAttempt.gateway_reference == rfnd_id)
+            .order_by(PaymentAttempt.attempt_number.desc(), PaymentAttempt.attempt_id.desc())
+            .first()
+        )
+        if matched_attempt is not None:
+            refund_by_rfnd = (
+                db.query(RefundRequest)
+                .filter(RefundRequest.refund_id == matched_attempt.refund_id)
+                .with_for_update()
+                .first()
+            )
+
+    refund_by_note: RefundRequest | None = None
+    if parsed_note_refund_id is not None:
+        refund_by_note = (
+            db.query(RefundRequest)
+            .filter(RefundRequest.refund_id == parsed_note_refund_id)
+            .with_for_update()
+            .first()
+        )
+
+    tx_by_pay_id = get_payment_by_provider_payment_id(db, pay_id) if pay_id else None
+
+    if (
+        refund_by_rfnd is not None
+        and parsed_note_refund_id is not None
+        and refund_by_rfnd.refund_id != parsed_note_refund_id
+    ):
+        raise _reject_reference_mismatch(
+            "Webhook notes.refund_id does not match matched PaymentAttempt refund."
+        )
+    if (
+        refund_by_rfnd is not None
+        and tx_by_pay_id is not None
+        and refund_by_rfnd.transaction_id != tx_by_pay_id.transaction_id
+    ):
+        raise _reject_reference_mismatch(
+            "Webhook payment_id does not match matched PaymentAttempt transaction."
+        )
+    if (
+        refund_by_note is not None
+        and tx_by_pay_id is not None
+        and refund_by_note.transaction_id != tx_by_pay_id.transaction_id
+    ):
+        raise _reject_reference_mismatch(
+            "Webhook notes.refund_id does not match payment_id transaction."
+        )
+
+    matched_refund: RefundRequest | None = None
+    if refund_by_rfnd is not None:
+        matched_refund = refund_by_rfnd
+    elif refund_by_note is not None:
+        note_tx = get_payment_by_id(db, refund_by_note.transaction_id)
+        note_attempts = get_payment_attempts_by_refund_id(db, refund_by_note.refund_id)
+        if _is_explicit_legacy_mock_tx(note_tx, note_attempts):
+            if pay_id is not None:
+                raise _reject_reference_mismatch(
+                    "Webhook payment_id cannot be verified against legacy mock transaction without provider_payment_id."
+                )
+            matched_refund = refund_by_note
+        else:
+            stored_note_pid = (
+                note_tx.provider_payment_id.strip()
+                if note_tx is not None and isinstance(note_tx.provider_payment_id, str)
+                else ""
+            )
+            if not stored_note_pid or not pay_id or pay_id != stored_note_pid:
+                raise _reject_reference_mismatch(
+                    "Cannot match live transaction via notes.refund_id without verified payment_id cross-reference."
+                )
+            matched_refund = refund_by_note
+    elif tx_by_pay_id is not None:
+        if parsed_note_refund_id is not None:
+            raise _reject_reference_mismatch(
+                "Webhook notes.refund_id does not match a refund on the referenced payment transaction."
+            )
+        tx_refunds = (
+            db.query(RefundRequest)
+            .filter(RefundRequest.transaction_id == tx_by_pay_id.transaction_id)
+            .order_by(RefundRequest.refund_id.desc())
+            .with_for_update()
+            .all()
+        )
+        if len(tx_refunds) > 1:
+            raise _reject_reference_mismatch(
+                "Multiple refunds exist for payment_id without unambiguous refund reference."
+            )
+        if len(tx_refunds) == 1:
+            matched_refund = tx_refunds[0]
+
+    attempts: list[PaymentAttempt] = []
+    matched_tx: Any = None
+    is_legacy_mock = False
+    if matched_refund is not None:
+        attempts = get_payment_attempts_by_refund_id(db, matched_refund.refund_id)
+        matched_tx = get_payment_by_id(db, matched_refund.transaction_id)
+        is_legacy_mock = _is_explicit_legacy_mock_tx(matched_tx, attempts)
+        if is_legacy_mock:
+            if pay_id is not None:
+                raise _reject_reference_mismatch(
+                    "Webhook payment_id cannot be verified against legacy mock transaction."
+                )
+        else:
+            stored_pid = (
+                matched_tx.provider_payment_id.strip()
+                if matched_tx is not None and isinstance(matched_tx.provider_payment_id, str)
+                else ""
+            )
+            if not stored_pid:
+                raise _reject_reference_mismatch(
+                    "Live payment transaction is missing verified provider_payment_id."
+                )
+            if not pay_id or pay_id != stored_pid:
+                raise _reject_reference_mismatch(
+                    "Webhook payment_id is missing or does not match PaymentTransaction.provider_payment_id."
+                )
+        if matched_attempt is None and attempts:
+            matched_attempt = attempts[-1]
+            if (
+                event_type.startswith("refund.")
+                and rfnd_id
+                and matched_attempt.gateway_reference
+                and matched_attempt.gateway_reference.strip() != rfnd_id
+            ):
+                raise _reject_reference_mismatch(
+                    "Webhook refund id conflicts with existing PaymentAttempt gateway_reference."
+                )
+
+        if event_type == "refund.processed":
+            raw_wh_amount = refund_entity.get("amount")
+            raw_wh_currency = refund_entity.get("currency")
+            raw_wh_pay_currency = payment_entity.get("currency")
+
+            raw_tx_curr = getattr(matched_tx, "currency", None) if matched_tx is not None else None
+            has_stored_tx_curr = bool(isinstance(raw_tx_curr, str) and raw_tx_curr.strip())
+
+            if not is_legacy_mock and not has_stored_tx_curr:
+                raise _reject_reference_mismatch(
+                    "Live payment transaction is missing stored currency; manual resolution required."
+                )
+
+            if is_legacy_mock and not has_stored_tx_curr:
+                if raw_wh_currency is not None or raw_wh_amount is not None:
+                    raise _reject_reference_mismatch(
+                        "Legacy mock transaction lacks stored currency to verify webhook financial identifiers."
+                    )
+                expected_currency = None
+                expected_minor_units = None
+            else:
+                try:
+                    expected_currency = normalize_and_validate_currency(
+                        raw_tx_curr,
+                        allow_none=False,
+                        field_name="payment.currency",
+                    )
+                    assert expected_currency is not None
+                    expected_minor_units = decimal_amount_to_minor_units(
+                        matched_refund.refund_amount,
+                        expected_currency,
+                    )
+                except ValueError as exc:
+                    raise _reject_reference_mismatch(
+                        f"Unable to validate refund currency/amount consistency: {exc}"
+                    ) from exc
+
+            if matched_tx is not None and matched_refund.refund_amount > matched_tx.payment_amount:
+                raise _reject_reference_mismatch(
+                    "Stored refund_amount exceeds PaymentTransaction.payment_amount."
+                )
+
+            if not is_legacy_mock:
+                if not isinstance(raw_wh_currency, str) or not raw_wh_currency.strip():
+                    raise _reject_reference_mismatch(
+                        "Webhook payload.refund.entity.currency is required for refund.processed."
+                    )
+                if raw_wh_amount is None or isinstance(raw_wh_amount, bool) or not isinstance(raw_wh_amount, int) or raw_wh_amount <= 0:
+                    raise _reject_reference_mismatch(
+                        "Webhook payload.refund.entity.amount must be a positive integer minor-unit amount for refund.processed."
+                    )
+
+            if expected_currency is not None and raw_wh_currency is not None:
+                try:
+                    wh_currency = normalize_and_validate_currency(
+                        raw_wh_currency,
+                        allow_none=False,
+                        field_name="webhook.refund.currency",
+                    )
+                except ValueError as exc:
+                    raise _reject_reference_mismatch(str(exc)) from exc
+                if wh_currency != expected_currency:
+                    raise _reject_reference_mismatch(
+                        f"Webhook currency '{wh_currency}' does not match expected currency '{expected_currency}'."
+                    )
+
+            if expected_currency is not None and raw_wh_pay_currency is not None:
+                try:
+                    wh_pay_currency = normalize_and_validate_currency(
+                        raw_wh_pay_currency,
+                        allow_none=False,
+                        field_name="webhook.payment.currency",
+                    )
+                except ValueError as exc:
+                    raise _reject_reference_mismatch(str(exc)) from exc
+                if wh_pay_currency != expected_currency:
+                    raise _reject_reference_mismatch(
+                        f"Webhook payment currency '{wh_pay_currency}' does not match expected currency '{expected_currency}'."
+                    )
+
+            if expected_minor_units is not None and raw_wh_amount is not None:
+                if isinstance(raw_wh_amount, bool) or not isinstance(raw_wh_amount, int) or raw_wh_amount <= 0:
+                    raise _reject_reference_mismatch(
+                        "Webhook payload.refund.entity.amount must be a positive integer minor-unit amount."
+                    )
+                if raw_wh_amount != expected_minor_units:
+                    raise _reject_reference_mismatch(
+                        f"Webhook amount '{raw_wh_amount}' minor units does not match expected '{expected_minor_units}' for {expected_currency}."
+                    )
+
+    event_record = WebhookEventRecord(
+        event_id=clean_event_id,
+        provider="razorpay",
+        event_type=event_type[:100],
+        payload_sha256=payload_sha256,
+        refund_id=matched_refund.refund_id if matched_refund is not None else None,
+    )
+    try:
+        db.add(event_record)
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "duplicate_ignored",
+                "event_id": clean_event_id,
+                "event_type": event_type,
+            },
+        )
+
+    if matched_refund is None:
+        db.commit()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "recorded_unmatched",
+                "event_id": clean_event_id,
+                "event_type": event_type,
+            },
+        )
+
+    reviewer_auth = getattr(request.app.state, "reviewer_authorizer", None) or _webhook_system_authorizer
+    status_after = matched_refund.refund_status
+
+    if event_type in {"refund.created", "refund.speed_changed"}:
+        if matched_attempt is not None and rfnd_id and not matched_attempt.gateway_reference:
+            update_payment_attempt_status(
+                db,
+                attempt_id=matched_attempt.attempt_id,
+                attempt_status=matched_attempt.attempt_status,
+                gateway_reference=rfnd_id,
+                provider_name="razorpay",
+            )
+        record_audit_event(
+            db,
+            event_type=EVENT_GATEWAY_OUTCOME_VERIFIED,
+            description=(
+                f"Razorpay webhook '{event_type}' recorded for refund {matched_refund.refund_id}"
+                + (f" (gateway_reference={rfnd_id})" if rfnd_id else "")
+            ),
+            refund_id=matched_refund.refund_id,
+        )
+    elif event_type == "refund.processed":
+        approval_check = verify_authorized_approval(
+            db,
+            refund_id=matched_refund.refund_id,
+            authorizer=reviewer_auth,
+        )
+        if not approval_check.is_authorized:
+            record_audit_event(
+                db,
+                event_type=EVENT_GATEWAY_OUTCOME_VERIFIED,
+                description=(
+                    f"Razorpay webhook 'refund.processed' received for refund {matched_refund.refund_id} "
+                    "without valid HITL approval; state left unchanged for manual review"
+                ),
+                refund_id=matched_refund.refund_id,
+            )
+        else:
+            if matched_attempt is not None and matched_attempt.attempt_status.strip().lower() in {"processing", "unknown"}:
+                update_payment_attempt_status(
+                    db,
+                    attempt_id=matched_attempt.attempt_id,
+                    attempt_status="succeeded",
+                    gateway_reference=rfnd_id,
+                    provider_name="razorpay",
+                )
+            elif matched_attempt is not None and rfnd_id and not matched_attempt.gateway_reference:
+                update_payment_attempt_status(
+                    db,
+                    attempt_id=matched_attempt.attempt_id,
+                    attempt_status=matched_attempt.attempt_status,
+                    gateway_reference=rfnd_id,
+                    provider_name="razorpay",
+                )
+
+            open_case = (
+                db.query(ReconciliationCase)
+                .filter(ReconciliationCase.refund_id == matched_refund.refund_id)
+                .order_by(ReconciliationCase.case_id.desc())
+                .with_for_update()
+                .first()
+            )
+            if open_case is not None and open_case.reconciliation_status not in {"resolved", "rejected"}:
+                open_case.verified_outcome = "payment_succeeded"
+                if rfnd_id:
+                    open_case.gateway_reference = rfnd_id
+                open_case.resolution_decision = "payment_succeeded"
+                open_case.reconciliation_status = "resolved"
+                open_case.resolved_by = "razorpay_webhook_verifier"
+                record_audit_event(
+                    db,
+                    event_type=EVENT_RECONCILIATION_APPROVED,
+                    description=f"Razorpay webhook resolved reconciliation case {open_case.case_id} as payment_succeeded",
+                    refund_id=matched_refund.refund_id,
+                )
+                record_audit_event(
+                    db,
+                    event_type=EVENT_RECONCILIATION_CASE_RESOLVED,
+                    description=f"Reconciliation case {open_case.case_id} closed by verified Razorpay webhook",
+                    refund_id=matched_refund.refund_id,
+                )
+
+            curr = matched_refund.refund_status.strip().lower()
+            if curr == "failed":
+                transition_refund_status(
+                    db,
+                    refund_id=matched_refund.refund_id,
+                    target_status="manual_reconciliation",
+                    authorizer=_webhook_system_authorizer,
+                    reason="Verified Razorpay webhook confirmed settlement",
+                )
+                curr = "manual_reconciliation"
+            if curr in {"manual_reconciliation", "escalated_to_finance", "resolved", "approved", "executing"}:
+                res_tr = transition_refund_status(
+                    db,
+                    refund_id=matched_refund.refund_id,
+                    target_status="completed",
+                    authorizer=reviewer_auth,
+                    reason="Verified Razorpay webhook confirmed refund.processed",
+                )
+                status_after = res_tr.new_status
+            record_audit_event(
+                db,
+                event_type=EVENT_PAYMENT_EXECUTION_SUCCEEDED,
+                description=(
+                    f"Razorpay webhook confirmed refund {matched_refund.refund_id} processed"
+                    + (f" (gateway_reference={rfnd_id})" if rfnd_id else "")
+                ),
+                refund_id=matched_refund.refund_id,
+            )
+    elif event_type == "refund.failed":
+        error_obj = refund_entity.get("error") if isinstance(refund_entity.get("error"), dict) else {}
+        raw_fail = error_obj.get("description") or refund_entity.get("status_reason") or "Razorpay webhook reported refund.failed"
+        safe_fail = sanitize_log_text(str(raw_fail), redact_emails=True, max_length=400)
+        if matched_attempt is not None and matched_attempt.attempt_status.strip().lower() in {"processing", "unknown"}:
+            update_payment_attempt_status(
+                db,
+                attempt_id=matched_attempt.attempt_id,
+                attempt_status="failed",
+                failure_reason=safe_fail,
+                gateway_reference=rfnd_id,
+                provider_name="razorpay",
+            )
+        open_case = (
+            db.query(ReconciliationCase)
+            .filter(ReconciliationCase.refund_id == matched_refund.refund_id)
+            .order_by(ReconciliationCase.case_id.desc())
+            .with_for_update()
+            .first()
+        )
+        if open_case is not None and open_case.reconciliation_status not in {"resolved", "rejected"}:
+            open_case.verified_outcome = "payment_failed"
+            if rfnd_id:
+                open_case.gateway_reference = rfnd_id
+        curr = matched_refund.refund_status.strip().lower()
+        if curr == "executing":
+            res_tr = transition_refund_status(
+                db,
+                refund_id=matched_refund.refund_id,
+                target_status="failed",
+                authorizer=_webhook_system_authorizer,
+                reason="Verified Razorpay webhook reported refund.failed",
+            )
+            status_after = res_tr.new_status
+        record_audit_event(
+            db,
+            event_type=EVENT_PAYMENT_EXECUTION_FAILED,
+            description=f"Razorpay webhook reported refund {matched_refund.refund_id} failed: {safe_fail}",
+            refund_id=matched_refund.refund_id,
+        )
+    else:
+        record_audit_event(
+            db,
+            event_type=EVENT_GATEWAY_OUTCOME_VERIFIED,
+            description=f"Razorpay webhook event '{event_type}' recorded for refund {matched_refund.refund_id}",
+            refund_id=matched_refund.refund_id,
+        )
+
+    db.commit()
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "processed",
+            "event_id": clean_event_id,
+            "event_type": event_type,
+            "refund_id": matched_refund.refund_id,
+            "refund_status": status_after,
+            "gateway_reference": rfnd_id,
+        },
     )
 
 

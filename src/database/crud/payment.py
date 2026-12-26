@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from src.database.crud.order import get_order_by_id
 from src.database.models import PaymentTransaction, RefundRequest
 from src.schemas.payment import PaymentTransactionCreate
+from src.utils.currency import normalize_and_validate_currency
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -19,11 +20,31 @@ def create_payment(
     if order is None:
         raise ValueError(f"Order with id {payment_data.order_id} does not exist")
 
+    clean_provider_payment_id = (
+        payment_data.provider_payment_id.strip()
+        if payment_data.provider_payment_id is not None and payment_data.provider_payment_id.strip()
+        else None
+    )
+    clean_payment_provider = (
+        payment_data.payment_provider.strip().lower()
+        if payment_data.payment_provider is not None and payment_data.payment_provider.strip()
+        else None
+    )
+
+    clean_currency = normalize_and_validate_currency(
+        payment_data.currency,
+        allow_none=True,
+        field_name="currency",
+    )
+
     payment = PaymentTransaction(
         order_id=payment_data.order_id,
         payment_amount=payment_data.payment_amount,
         payment_status=payment_data.payment_status,
         payment_method=payment_data.payment_method,
+        currency=clean_currency,
+        provider_payment_id=clean_provider_payment_id,
+        payment_provider=clean_payment_provider,
     )
 
     try:
@@ -54,6 +75,22 @@ def get_payment_by_id(
     return (
         db.query(PaymentTransaction)
         .filter(PaymentTransaction.transaction_id == transaction_id)
+        .first()
+    )
+
+
+def get_payment_by_provider_payment_id(
+    db: Session,
+    provider_payment_id: str,
+) -> PaymentTransaction | None:
+    """Fetch a payment transaction by external gateway payment identifier (e.g., Razorpay pay_...)."""
+
+    clean = (provider_payment_id or "").strip()
+    if not clean:
+        return None
+    return (
+        db.query(PaymentTransaction)
+        .filter(PaymentTransaction.provider_payment_id == clean)
         .first()
     )
 
@@ -92,6 +129,16 @@ def update_payment(
     payment.payment_amount = payment_data.payment_amount
     payment.payment_status = payment_data.payment_status
     payment.payment_method = payment_data.payment_method
+    if payment_data.currency is not None:
+        payment.currency = normalize_and_validate_currency(
+            payment_data.currency,
+            allow_none=True,
+            field_name="currency",
+        )
+    if payment_data.provider_payment_id is not None:
+        payment.provider_payment_id = payment_data.provider_payment_id.strip() or None
+    if payment_data.payment_provider is not None:
+        payment.payment_provider = payment_data.payment_provider.strip().lower() or None
 
     try:
         db.commit()

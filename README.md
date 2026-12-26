@@ -223,6 +223,11 @@ $env:VIRA_MOCK_EMAIL_MODE = "success"
 
 These development tokens are not suitable for production. Production requires OIDC authentication and separately provisioned authorization allowlists and secrets.
 
+#### Optional: Keycloak OIDC Login & Razorpay Test Mode
+
+- **Keycloak OIDC (Authorization Code + PKCE in Streamlit, JWT validation in FastAPI):** Set `AUTH_MODE=oidc`, `VIRA_UI_AUTH_MODE=oidc`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, `OIDC_ROLE_MAP_JSON` (mapping realm/client role names explicitly to `customer`, `human_reviewer`, `finance_reviewer`, or `admin`), `VIRA_OIDC_CLIENT_ID`, and `VIRA_OIDC_REDIRECT_URI` (see [`.env.example`](.env.example) and [docs/security.md](docs/security.md)).
+- **Razorpay Test Mode (`PAYMENT_GATEWAY_PROVIDER=razorpay`):** Set `RAZORPAY_TEST_MODE=true`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` in local `.env` (never live `rzp_live_*` keys in development/test). Refund creation sends `X-Refund-Idempotency` and zero auto-retries; incoming Razorpay webhooks verify `X-Razorpay-Signature` against raw request bytes before JSON parsing and deduplicate via `X-Razorpay-Event-Id` (or SHA-256 fallback) at `POST /api/v1/webhooks/razorpay`.
+
 ### 8. Start the FastAPI backend
 
 ```powershell

@@ -31,6 +31,7 @@ REQUIRED_APPLICATION_TABLES: frozenset[str] = frozenset(
         "payment_transactions",
         "reconciliation_cases",
         "refund_requests",
+        "webhook_events",
         "workflow_threads",
     }
 )

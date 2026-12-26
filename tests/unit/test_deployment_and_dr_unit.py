@@ -120,6 +120,7 @@ def test_schema_guard_blocks_missing_tables_stale_alembic_and_startup_accepts_he
                 "payment_transactions",
                 "reconciliation_cases",
                 "refund_requests",
+                "webhook_events",
                 "workflow_threads",
             ):
                 if tbl == "alembic_version":

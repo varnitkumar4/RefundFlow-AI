@@ -16,6 +16,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from src.utils.currency import normalize_and_validate_currency
+
 DEV_OR_TEST_ENVS: frozenset[str] = frozenset({"dev", "development", "test", "testing", "local"})
 LOCALHOST_JWKS_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 ALLOWED_OIDC_ALGORITHMS: frozenset[str] = frozenset(
@@ -52,7 +54,7 @@ _PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
 
 ALLOWED_LLM_PROVIDERS: frozenset[str] = frozenset({"mock", "groq"})
 ALLOWED_EMBEDDING_PROVIDERS: frozenset[str] = frozenset({"mock", "huggingface"})
-ALLOWED_PAYMENT_GATEWAY_PROVIDERS: frozenset[str] = frozenset({"mock", "http"})
+ALLOWED_PAYMENT_GATEWAY_PROVIDERS: frozenset[str] = frozenset({"mock", "http", "razorpay"})
 ALLOWED_EMAIL_PROVIDERS: frozenset[str] = frozenset({"mock", "http"})
 
 
@@ -322,11 +324,21 @@ class Settings(BaseSettings):
     VIRA_MOCK_GATEWAY_MODE: str | None = None
     VIRA_MOCK_EMAIL_MODE: str | None = None
 
-    # External provider adapters (dev defaults stay offline/mock; production requires explicit HTTP providers)
+    # External provider adapters (dev defaults stay offline/mock; production requires explicit 'http' or 'razorpay')
     PAYMENT_GATEWAY_PROVIDER: str = "mock"
     PAYMENT_GATEWAY_BASE_URL: str | None = None
     PAYMENT_GATEWAY_API_KEY: str | None = None
     PAYMENT_GATEWAY_TIMEOUT_SECONDS: float = 15.0
+
+    # Razorpay Payment Gateway integration (Test Mode default; secrets injected at runtime only)
+    RAZORPAY_KEY_ID: str | None = None
+    RAZORPAY_KEY_SECRET: str | None = None
+    RAZORPAY_WEBHOOK_SECRET: str | None = None
+    RAZORPAY_BASE_URL: str = "https://api.razorpay.com"
+    RAZORPAY_TEST_MODE: bool = True
+    RAZORPAY_CURRENCY: str = "INR"
+    RAZORPAY_TIMEOUT_SECONDS: float = 15.0
+    RAZORPAY_MAX_RETRIES: int = 2
 
     EMAIL_PROVIDER: str = "mock"
     EMAIL_PROVIDER_BASE_URL: str | None = None
@@ -335,7 +347,7 @@ class Settings(BaseSettings):
     EMAIL_PROVIDER_TIMEOUT_SECONDS: float = 10.0
     EMAIL_PROVIDER_MAX_RETRIES: int = 2
 
-    # Authentication & API security configuration (OIDC/JWT + hardening)
+    # Authentication & API security configuration (OIDC/JWT + Keycloak PKCE + hardening)
     AUTH_MODE: str = "dev"
     OIDC_ISSUER: str | None = None
     OIDC_AUDIENCE: str | None = None
@@ -348,6 +360,11 @@ class Settings(BaseSettings):
     OIDC_CUSTOMER_ID_CLAIM: str = "customer_id"
     OIDC_REVIEWER_ID_CLAIM: str = "reviewer_id"
     OIDC_ROLE_MAP_JSON: str | None = None
+    OIDC_CLIENT_ID: str | None = None
+    OIDC_CLIENT_SECRET: str | None = None
+    OIDC_REDIRECT_URI: str | None = None
+    OIDC_END_SESSION_ENDPOINT: str | None = None
+    OIDC_SCOPES: str = "openid profile email"
     CORS_ALLOWED_ORIGINS: str = ""
     TRUSTED_HOSTS: str = ""
     TRUSTED_PROXY_IPS: str = ""
@@ -469,14 +486,55 @@ class Settings(BaseSettings):
         gw_provider = (self.PAYMENT_GATEWAY_PROVIDER or "mock").strip().lower()
         if gw_provider not in ALLOWED_PAYMENT_GATEWAY_PROVIDERS:
             raise ValueError(
-                f"Unsupported PAYMENT_GATEWAY_PROVIDER '{gw_provider}'; use 'mock' or 'http'"
+                f"Unsupported PAYMENT_GATEWAY_PROVIDER '{gw_provider}'; use 'mock', 'http', or 'razorpay'"
             )
-        if self.PAYMENT_GATEWAY_TIMEOUT_SECONDS <= 0.0 or self.PAYMENT_GATEWAY_TIMEOUT_SECONDS > 120.0:
+        if not math.isfinite(float(self.PAYMENT_GATEWAY_TIMEOUT_SECONDS)) or self.PAYMENT_GATEWAY_TIMEOUT_SECONDS <= 0.0 or self.PAYMENT_GATEWAY_TIMEOUT_SECONDS > 120.0:
             raise ValueError("PAYMENT_GATEWAY_TIMEOUT_SECONDS must be > 0 and <= 120")
         if self.PAYMENT_GATEWAY_BASE_URL and self.PAYMENT_GATEWAY_BASE_URL.strip():
             validate_external_https_url(
                 self.PAYMENT_GATEWAY_BASE_URL,
                 name="PAYMENT_GATEWAY_BASE_URL",
+                allow_localhost_http=allow_localhost_http,
+            )
+
+        if not math.isfinite(float(self.RAZORPAY_TIMEOUT_SECONDS)) or self.RAZORPAY_TIMEOUT_SECONDS <= 0.0 or self.RAZORPAY_TIMEOUT_SECONDS > 120.0:
+            raise ValueError("RAZORPAY_TIMEOUT_SECONDS must be > 0 and <= 120")
+        if self.RAZORPAY_MAX_RETRIES < 0 or self.RAZORPAY_MAX_RETRIES > 5:
+            raise ValueError("RAZORPAY_MAX_RETRIES must be between 0 and 5")
+        if self.RAZORPAY_BASE_URL and self.RAZORPAY_BASE_URL.strip():
+            validate_external_https_url(
+                self.RAZORPAY_BASE_URL,
+                name="RAZORPAY_BASE_URL",
+                allow_localhost_http=allow_localhost_http,
+            )
+        clean_currency = normalize_and_validate_currency(
+            self.RAZORPAY_CURRENCY,
+            allow_none=False,
+            field_name="RAZORPAY_CURRENCY",
+        )
+        assert clean_currency is not None
+        self.RAZORPAY_CURRENCY = clean_currency
+
+        if is_dev_or_test_env(app_env):
+            if not self.RAZORPAY_TEST_MODE:
+                raise ValueError(
+                    "RAZORPAY_TEST_MODE cannot be disabled in non-production environments"
+                )
+            if (self.RAZORPAY_KEY_ID or "").strip().startswith("rzp_live_"):
+                raise ValueError(
+                    "Live Razorpay credentials ('rzp_live_*') are prohibited in non-production environments"
+                )
+
+        if self.OIDC_REDIRECT_URI and self.OIDC_REDIRECT_URI.strip():
+            validate_external_https_url(
+                self.OIDC_REDIRECT_URI,
+                name="OIDC_REDIRECT_URI",
+                allow_localhost_http=allow_localhost_http,
+            )
+        if self.OIDC_END_SESSION_ENDPOINT and self.OIDC_END_SESSION_ENDPOINT.strip():
+            validate_external_https_url(
+                self.OIDC_END_SESSION_ENDPOINT,
+                name="OIDC_END_SESSION_ENDPOINT",
                 allow_localhost_http=allow_localhost_http,
             )
 
@@ -555,17 +613,41 @@ def validate_production_deployment_settings(target: Settings) -> None:
 
     if (target.VIRA_MOCK_GATEWAY_MODE or "").strip():
         raise ValueError("VIRA_MOCK_GATEWAY_MODE must not be set when APP_ENV='production'")
-    if (target.PAYMENT_GATEWAY_PROVIDER or "mock").strip().lower() != "http":
+    gw_provider = (target.PAYMENT_GATEWAY_PROVIDER or "mock").strip().lower()
+    if gw_provider not in {"http", "razorpay"}:
         raise ValueError(
-            "PAYMENT_GATEWAY_PROVIDER must be explicitly set to 'http' when APP_ENV='production' (mock payment gateways are forbidden)"
+            "PAYMENT_GATEWAY_PROVIDER must be explicitly set to 'http' or 'razorpay' when APP_ENV='production' (mock payment gateways are forbidden)"
         )
-    validate_external_https_url(
-        target.PAYMENT_GATEWAY_BASE_URL,
-        name="PAYMENT_GATEWAY_BASE_URL",
-        allow_localhost_http=False,
-    )
-    if is_placeholder_secret(target.PAYMENT_GATEWAY_API_KEY):
-        raise ValueError("PAYMENT_GATEWAY_API_KEY must be configured with a non-placeholder credential in production")
+    if gw_provider == "http":
+        validate_external_https_url(
+            target.PAYMENT_GATEWAY_BASE_URL,
+            name="PAYMENT_GATEWAY_BASE_URL",
+            allow_localhost_http=False,
+        )
+        if is_placeholder_secret(target.PAYMENT_GATEWAY_API_KEY):
+            raise ValueError("PAYMENT_GATEWAY_API_KEY must be configured with a non-placeholder credential in production")
+    elif gw_provider == "razorpay":
+        normalize_and_validate_currency(
+            target.RAZORPAY_CURRENCY,
+            allow_none=False,
+            field_name="RAZORPAY_CURRENCY",
+        )
+        validate_external_https_url(
+            target.RAZORPAY_BASE_URL,
+            name="RAZORPAY_BASE_URL",
+            allow_localhost_http=False,
+        )
+        if is_placeholder_secret(target.RAZORPAY_KEY_ID):
+            raise ValueError("RAZORPAY_KEY_ID must be configured with a non-placeholder credential in production")
+        if is_placeholder_secret(target.RAZORPAY_KEY_SECRET):
+            raise ValueError("RAZORPAY_KEY_SECRET must be configured with a non-placeholder credential in production")
+        if is_placeholder_secret(target.RAZORPAY_WEBHOOK_SECRET):
+            raise ValueError("RAZORPAY_WEBHOOK_SECRET must be configured with a non-placeholder credential in production")
+        clean_key_id = (target.RAZORPAY_KEY_ID or "").strip()
+        if not target.RAZORPAY_TEST_MODE and clean_key_id.startswith("rzp_test_"):
+            raise ValueError("RAZORPAY_TEST_MODE=false requires a non-test Razorpay key ID")
+        if target.RAZORPAY_TEST_MODE and clean_key_id.startswith("rzp_live_"):
+            raise ValueError("RAZORPAY_TEST_MODE=true cannot be paired with a live Razorpay key ID")
 
     if (target.VIRA_MOCK_EMAIL_MODE or "").strip():
         raise ValueError("VIRA_MOCK_EMAIL_MODE must not be set when APP_ENV='production'")

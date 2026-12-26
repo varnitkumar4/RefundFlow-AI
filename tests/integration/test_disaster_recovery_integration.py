@@ -325,6 +325,84 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
         res = verify_database_schema_compatibility(mig_sf, require_alembic_head=True)
         assert res.compatible is True
         assert res.current_versions == get_expected_alembic_heads()
+
+        # Verify safe vs guarded downgrade of d4e5f6a7b8c9 (never silently rounds/drops data):
+        with mig_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO customers (customer_id, name, email) VALUES (1, 'Safe Legacy', 'safe_mig@example.com')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO orders (order_id, customer_id, total_amount) VALUES (1, 1, 125.50)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO payment_transactions "
+                    "(transaction_id, order_id, payment_amount, payment_status, payment_method, currency) "
+                    "VALUES (1, 1, 125.50, 'captured', 'card', NULL)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO refund_requests "
+                    "(refund_id, order_id, transaction_id, refund_amount, refund_reason, refund_status) "
+                    "VALUES (1, 1, 1, 125.50, 'Legacy 2-decimal compatible row', 'pending')"
+                )
+            )
+
+        # Compatible 2-decimal NULL-currency rows allow lossless downgrade -> upgrade cleanly
+        _run_alembic("downgrade", "-1")
+        _run_alembic("upgrade", "head")
+
+        # 3-decimal amount MUST block downgrade fail-closed without silent rounding
+        with mig_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE refund_requests SET refund_amount = 12.345 WHERE refund_id = 1")
+            )
+        proc_bad_scale = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc_bad_scale.returncode != 0
+        assert "Refusing unsafe downgrade of d4e5f6a7b8c9" in proc_bad_scale.stdout
+        with mig_engine.connect() as conn:
+            amt = conn.execute(text("SELECT refund_amount FROM refund_requests WHERE refund_id = 1")).scalar()
+            assert Decimal(str(amt)) == Decimal("12.345")
+            ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver == "d4e5f6a7b8c9"
+
+        # Non-NULL PaymentTransaction.currency MUST also block downgrade fail-closed
+        with mig_engine.begin() as conn:
+            conn.execute(text("UPDATE refund_requests SET refund_amount = 12.34 WHERE refund_id = 1"))
+            conn.execute(text("UPDATE payment_transactions SET currency = 'USD' WHERE transaction_id = 1"))
+        proc_bad_curr = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc_bad_curr.returncode != 0
+        assert "payment_transactions.currency" in proc_bad_curr.stdout
+        with mig_engine.connect() as conn:
+            curr_val = conn.execute(
+                text("SELECT currency FROM payment_transactions WHERE transaction_id = 1")
+            ).scalar()
+            assert curr_val == "USD"
+            ver2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver2 == "d4e5f6a7b8c9"
     finally:
         if mig_engine is not None:
             mig_engine.dispose()

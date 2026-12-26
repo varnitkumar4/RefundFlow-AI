@@ -308,3 +308,73 @@ def verify_webhook_hmac_signature(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid webhook signature",
         )
+
+
+def verify_razorpay_webhook_signature(
+    *,
+    raw_body: bytes,
+    signature_header: str | None,
+    webhook_secret: str | None,
+) -> None:
+    """Verify Razorpay `X-Razorpay-Signature` HMAC-SHA256 hex digest over exact raw body bytes.
+
+    Razorpay signs webhooks using `HMAC_SHA256(raw_request_body, RAZORPAY_WEBHOOK_SECRET)`
+    and does not send a separate custom timestamp header. Cryptographic verification runs before
+    parsing JSON or checking optional `created_at` replay age.
+    """
+    clean_secret = (webhook_secret or "").strip()
+    if not clean_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Razorpay webhook signature verification is not configured (fail-closed)",
+        )
+    if not signature_header or not signature_header.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Razorpay webhook signature header",
+        )
+
+    provided = signature_header.strip()
+    expected = hmac.new(
+        clean_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(provided.lower(), expected.lower()):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Razorpay webhook signature",
+        )
+
+
+RAZORPAY_WEBHOOK_RETRY_WINDOW_SECONDS = 86_400
+RAZORPAY_WEBHOOK_FUTURE_SKEW_SECONDS = 300
+
+
+def validate_razorpay_webhook_created_at(
+    *,
+    payload_created_at: int | None,
+    max_age_seconds: int = RAZORPAY_WEBHOOK_RETRY_WINDOW_SECONDS,
+    future_skew_seconds: int = RAZORPAY_WEBHOOK_FUTURE_SKEW_SECONDS,
+    now_ts: int | None = None,
+) -> None:
+    """Validate optional Razorpay `created_at` against Razorpay's 24-hour retry window.
+
+    Does NOT reject legitimate delayed Razorpay retries (> 300s old) within the 24-hour
+    exponential-backoff window; duplicate/replay protection rests primarily on durable
+    `X-Razorpay-Event-Id` deduplication in `webhook_events`.
+    """
+    if payload_created_at is None:
+        return
+    if int(payload_created_at) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Razorpay webhook created_at timestamp",
+        )
+    current_ts = int(now_ts) if now_ts is not None else int(time.time())
+    age = current_ts - int(payload_created_at)
+    if age > max(1, int(max_age_seconds)) or age < -max(0, int(future_skew_seconds)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Razorpay webhook event created_at outside allowed 24-hour retry window",
+        )

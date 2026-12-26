@@ -298,6 +298,15 @@ def test_http_payment_gateway_failure_matrix_never_assumes_timeout_failed(monkey
         "update_payment_attempt_status",
         lambda _db, attempt_id, attempt_status, failure_reason=None: recorded_attempt_statuses.append(attempt_status),
     )
+    monkeypatch.setattr(
+        gw_mod,
+        "get_payment_by_id",
+        lambda *_a, **_kw: SimpleNamespace(
+            transaction_id=20,
+            payment_provider="http",
+            currency="USD",
+        ),
+    )
     monkeypatch.setattr(gw_mod, "record_audit_event", lambda *_a, **_kw: None)
 
     timeout_gw = HTTPPaymentGateway(

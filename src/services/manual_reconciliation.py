@@ -1,4 +1,5 @@
 from datetime import datetime
+import os
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -11,19 +12,27 @@ from src.database.crud.approval import (
 )
 from src.database.crud.audit import get_audit_logs_by_refund_id
 from src.database.crud.order import get_order_by_id
+from src.database.crud.payment import get_payment_by_id
 from src.database.crud.payment_attempt import (
     MAX_PAYMENT_ATTEMPTS,
     get_payment_attempts_by_refund_id,
     update_payment_attempt_status,
 )
-from src.database.models import ReconciliationCase, RefundRequest
+from src.database.models import PaymentAttempt, ReconciliationCase, RefundRequest
 from src.schemas.audit import AuditLogResponse
 from src.schemas.payment_attempt import PaymentAttemptResponse
 from src.services.alerting import alert_manager
 from src.services.approval_service import verify_authorized_approval
 from src.services.audit_service import record_audit_event
 from src.services.idempotency_service import check_execution_idempotency
-from src.services.payment_gateway import EVENT_PAYMENT_EXECUTION_SUCCEEDED
+from src.services.payment_gateway import (
+    EVENT_PAYMENT_EXECUTION_SUCCEEDED,
+    HTTPPaymentGateway,
+    MockPaymentGateway,
+    PaymentGateway,
+    PaymentGatewayLookupRequest,
+    RazorpayPaymentGateway,
+)
 from src.services.refund_status import transition_refund_status
 from src.utils.logger import get_logger
 from src.utils.metrics import metrics_registry
@@ -454,6 +463,183 @@ def add_investigation_note(
         raise
 
 
+def _verify_outcome_against_gateway(
+    db: Session,
+    *,
+    case: ReconciliationCase,
+    refund: RefundRequest,
+    attempts: list[PaymentAttempt],
+    claimed_outcome: Literal["payment_succeeded", "payment_failed", "reject_reconciliation"],
+    supplied_gateway_reference: str | None,
+    gateway: PaymentGateway | None,
+    require_gateway_lookup: bool = False,
+) -> str | None:
+    """Verify claimed reconciliation outcome against authoritative gateway lookup."""
+    refund_tx_id = getattr(refund, "transaction_id", None)
+    payment_tx = (
+        get_payment_by_id(db, refund_tx_id)
+        if isinstance(refund_tx_id, int)
+        else None
+    )
+    raw_tx_provider = getattr(payment_tx, "payment_provider", None) if payment_tx is not None else None
+    tx_provider = raw_tx_provider.strip().lower() if isinstance(raw_tx_provider, str) else ""
+    attempt_providers = {
+        raw_p.strip().lower()
+        for a in attempts
+        for raw_p in (getattr(a, "provider_name", None),)
+        if isinstance(raw_p, str) and raw_p.strip()
+    }
+    has_external_provider = bool(
+        (tx_provider and tx_provider != "mock")
+        or any(p != "mock" for p in attempt_providers)
+    )
+    env_app = (os.environ.get("APP_ENV") or "").strip().lower()
+    env_gateway_provider = (os.environ.get("PAYMENT_GATEWAY_PROVIDER") or "").strip().lower()
+    is_non_mock_env = bool(
+        env_app == "production"
+        or (env_gateway_provider and env_gateway_provider != "mock")
+    )
+    is_non_mock_gateway = gateway is not None and not isinstance(gateway, MockPaymentGateway)
+    strict_lookup = bool(
+        require_gateway_lookup
+        or is_non_mock_gateway
+        or has_external_provider
+        or is_non_mock_env
+    )
+
+    candidate_ref = (
+        supplied_gateway_reference.strip()[:128]
+        if supplied_gateway_reference and supplied_gateway_reference.strip()
+        else (
+            case.gateway_reference
+            or next((a.gateway_reference for a in reversed(attempts) if a.gateway_reference), None)
+        )
+    )
+
+    if gateway is None:
+        if strict_lookup:
+            raise ValueError(
+                "Payment gateway lookup is required before verifying reconciliation outcome"
+            )
+        return candidate_ref
+
+    attempt_num = attempts[-1].attempt_number if attempts else 1
+    raw_pid = getattr(payment_tx, "provider_payment_id", None) if payment_tx is not None else None
+    provider_payment_id = raw_pid if isinstance(raw_pid, str) and raw_pid.strip() else None
+    lookup_req = PaymentGatewayLookupRequest(
+        refund_id=refund.refund_id,
+        idempotency_key=f"vira-refund-{refund.refund_id}-att-{attempt_num}",
+        gateway_reference=candidate_ref,
+        provider_payment_id=provider_payment_id,
+    )
+
+    try:
+        lookup_res = gateway.lookup_refund(lookup_req)
+    except Exception as exc:
+        record_audit_event(
+            db,
+            event_type=EVENT_GATEWAY_OUTCOME_VERIFIED,
+            description=(
+                f"Gateway lookup error on case {case.case_id} ({type(exc).__name__}); verification blocked"
+            ),
+            refund_id=refund.refund_id,
+        )
+        raise ValueError(
+            f"Payment gateway lookup failed ({type(exc).__name__}); cannot verify outcome"
+        ) from exc
+
+    provider_status = (lookup_res.provider_status or "unknown").strip().lower()
+    lookup_ref = (
+        lookup_res.gateway_reference.strip()[:128]
+        if lookup_res.gateway_reference and lookup_res.gateway_reference.strip()
+        else None
+    )
+    is_mock_without_lookup_map = (
+        isinstance(gateway, MockPaymentGateway)
+        and not gateway.lookup_outcomes
+        and not strict_lookup
+    )
+    is_unrecorded_mock = is_mock_without_lookup_map and (
+        lookup_res.failure_reason == "No prior gateway invocation found for reconciliation lookup"
+        or provider_status == "unknown"
+    )
+
+    record_audit_event(
+        db,
+        event_type=EVENT_GATEWAY_OUTCOME_VERIFIED,
+        description=(
+            f"Gateway lookup for case {case.case_id} returned provider_status='{provider_status}'"
+            + (f" (gateway_reference={lookup_ref})" if lookup_ref else "")
+        ),
+        refund_id=refund.refund_id,
+    )
+
+    if claimed_outcome == "payment_succeeded":
+        if provider_status in {"succeeded", "completed", "processed"}:
+            if (
+                lookup_ref
+                and supplied_gateway_reference
+                and supplied_gateway_reference.strip()
+                and lookup_ref != supplied_gateway_reference.strip()
+            ):
+                raise ValueError(
+                    "Supplied gateway_reference conflicts with authoritative payment gateway reference"
+                )
+            resolved_ref = lookup_ref or candidate_ref
+            if not resolved_ref:
+                raise ValueError(
+                    "Cannot confirm payment_succeeded: payment gateway lookup did not return a gateway reference"
+                )
+            return resolved_ref
+        if provider_status in {"failed", "declined"}:
+            raise ValueError(
+                "Cannot confirm payment_succeeded: payment gateway lookup reports refund failed"
+            )
+        if provider_status in {"pending", "created", "processing", "initiated"}:
+            raise ValueError(
+                "Cannot confirm payment_succeeded: payment gateway lookup reports refund is still pending"
+            )
+        if is_unrecorded_mock and candidate_ref:
+            return candidate_ref
+        raise ValueError(
+            f"Cannot confirm payment_succeeded: payment gateway lookup returned '{provider_status}'"
+        )
+
+    if claimed_outcome == "payment_failed":
+        if provider_status in {"succeeded", "completed", "processed"}:
+            raise ValueError(
+                "Cannot mark payment_failed: payment gateway lookup confirms refund succeeded"
+            )
+        if provider_status in {"pending", "created", "processing", "initiated"}:
+            raise ValueError(
+                "Cannot mark payment_failed: payment gateway lookup reports refund is still pending"
+            )
+        if provider_status in {"failed", "declined"}:
+            return lookup_ref or candidate_ref
+        if is_unrecorded_mock:
+            return candidate_ref
+        raise ValueError(
+            f"Cannot mark payment_failed: payment gateway lookup returned '{provider_status}'"
+        )
+
+    # claimed_outcome == "reject_reconciliation"
+    if provider_status in {"succeeded", "completed", "processed"}:
+        raise ValueError(
+            "Cannot reject reconciliation: payment gateway lookup confirms refund succeeded"
+        )
+    if provider_status in {"pending", "created", "processing", "initiated"}:
+        raise ValueError(
+            "Cannot reject reconciliation while payment gateway reports refund pending"
+        )
+    if provider_status in {"failed", "declined"}:
+        return lookup_ref or candidate_ref
+    if is_unrecorded_mock:
+        return candidate_ref
+    raise ValueError(
+        f"Cannot reject reconciliation while payment gateway lookup returned '{provider_status}'"
+    )
+
+
 def record_verified_payment_outcome(
     db: Session,
     case_id: int,
@@ -462,6 +648,8 @@ def record_verified_payment_outcome(
     gateway_reference: str | None = None,
     notes: str | None = None,
     authorizer: ReviewerAuthorizer | None = None,
+    gateway: PaymentGateway | None = None,
+    require_gateway_lookup: bool = False,
 ) -> ReconciliationCaseResult:
     """Record a verified gateway/payment outcome on an active reconciliation case."""
 
@@ -497,17 +685,48 @@ def record_verified_payment_outcome(
                 f"Cannot modify closed reconciliation case {case_id}"
             )
 
-        cleaned_ref = (
-            gateway_reference.strip()[:128]
-            if gateway_reference is not None and gateway_reference.strip()
-            else case.gateway_reference
-        )
+        attempts = get_payment_attempts_by_refund_id(db, case.refund_id)
+
         if normalized_outcome == "payment_succeeded":
-            attempts = get_payment_attempts_by_refund_id(db, case.refund_id)
             if not attempts:
                 raise ValueError(
                     f"Cannot verify payment_succeeded for refund {case.refund_id}: no payment attempts exist"
                 )
+            initial_ref = (
+                gateway_reference.strip()[:128]
+                if gateway_reference is not None and gateway_reference.strip()
+                else case.gateway_reference
+            )
+            if not initial_ref and gateway is None and not require_gateway_lookup:
+                raise ValueError(
+                    "gateway_reference is required to verify payment_succeeded"
+                )
+
+        refund = db.query(RefundRequest).filter(RefundRequest.refund_id == case.refund_id).first()
+        verified_ref: str | None = None
+        if normalized_outcome in {"payment_succeeded", "payment_failed"}:
+            if refund is None:
+                raise ValueError(f"Refund {case.refund_id} does not exist")
+            verified_ref = _verify_outcome_against_gateway(
+                db,
+                case=case,
+                refund=refund,
+                attempts=attempts,
+                claimed_outcome=normalized_outcome,  # type: ignore[arg-type]
+                supplied_gateway_reference=gateway_reference,
+                gateway=gateway,
+                require_gateway_lookup=require_gateway_lookup,
+            )
+
+        cleaned_ref = (
+            verified_ref
+            or (
+                gateway_reference.strip()[:128]
+                if gateway_reference is not None and gateway_reference.strip()
+                else case.gateway_reference
+            )
+        )
+        if normalized_outcome == "payment_succeeded":
             if not cleaned_ref:
                 raise ValueError(
                     "gateway_reference is required to verify payment_succeeded"
@@ -664,6 +883,8 @@ def resolve_reconciliation_case(
     decision: ReconciliationDecision | str,
     authorizer: ReviewerAuthorizer | None = None,
     approval_authorizer: ReviewerAuthorizer | None = None,
+    gateway: PaymentGateway | None = None,
+    require_gateway_lookup: bool = False,
 ) -> ReconciliationCaseResult:
     """Resolve or escalate a reconciliation case based on an authorized finance reviewer decision.
 
@@ -726,6 +947,17 @@ def resolve_reconciliation_case(
         )
 
         if decision_obj.decision == "payment_succeeded":
+            verified_ref = _verify_outcome_against_gateway(
+                db,
+                case=case,
+                refund=refund,
+                attempts=attempts,
+                claimed_outcome="payment_succeeded",
+                supplied_gateway_reference=decision_obj.gateway_reference,
+                gateway=gateway,
+                require_gateway_lookup=require_gateway_lookup,
+            )
+            effective_gateway_ref = verified_ref or effective_gateway_ref
             if not attempts:
                 raise ValueError(
                     f"Cannot resolve refund {case.refund_id} as payment_succeeded: no payment attempts exist"
@@ -856,6 +1088,17 @@ def resolve_reconciliation_case(
             )
 
         if decision_obj.decision == "payment_failed":
+            verified_failed_ref = _verify_outcome_against_gateway(
+                db,
+                case=case,
+                refund=refund,
+                attempts=attempts,
+                claimed_outcome="payment_failed",
+                supplied_gateway_reference=decision_obj.gateway_reference,
+                gateway=gateway,
+                require_gateway_lookup=require_gateway_lookup,
+            )
+            effective_gateway_ref = verified_failed_ref or effective_gateway_ref
             if effective_gateway_ref:
                 case.gateway_reference = effective_gateway_ref
             if decision_obj.notes and decision_obj.notes.strip():
@@ -1029,6 +1272,16 @@ def resolve_reconciliation_case(
             )
 
         # decision_obj.decision == "reject_reconciliation"
+        _verify_outcome_against_gateway(
+            db,
+            case=case,
+            refund=refund,
+            attempts=attempts,
+            claimed_outcome="reject_reconciliation",
+            supplied_gateway_reference=decision_obj.gateway_reference,
+            gateway=gateway,
+            require_gateway_lookup=require_gateway_lookup,
+        )
         if any(
             a.attempt_status.strip().lower() in {"succeeded", "completed"}
             for a in attempts
@@ -1222,6 +1475,8 @@ def reenter_escalated_reconciliation_case(
     gateway_reference: str | None = None,
     escalation_reason: str | None = None,
     email_provider: "NotificationProvider | None" = None,
+    gateway: PaymentGateway | None = None,
+    require_gateway_lookup: bool = False,
 ) -> ReconciliationCaseResult:
     """Safely re-enter an open/escalated reconciliation case after the original workflow ended.
 
@@ -1370,6 +1625,8 @@ def reenter_escalated_reconciliation_case(
             gateway_reference=gateway_reference,
             notes=note,
             authorizer=authorizer,
+            gateway=gateway,
+            require_gateway_lookup=require_gateway_lookup,
         )
 
     if action == "escalate":
@@ -1459,6 +1716,8 @@ def reenter_escalated_reconciliation_case(
             ),
             authorizer=authorizer,
             approval_authorizer=approval_authorizer,
+            gateway=gateway,
+            require_gateway_lookup=require_gateway_lookup,
         )
         if decision == "payment_succeeded":
             _send_reentry_notification_safely(

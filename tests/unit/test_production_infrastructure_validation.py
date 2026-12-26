@@ -227,6 +227,7 @@ def test_dependency_outage_503_and_app_rollback_compatibility(tmp_path):
                 "payment_transactions",
                 "reconciliation_cases",
                 "refund_requests",
+                "webhook_events",
                 "workflow_threads",
             ):
                 if tbl == "alembic_version":

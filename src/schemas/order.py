@@ -8,8 +8,8 @@ class OrderCreate(BaseModel):
     customer_id: int = Field(gt=0)
     total_amount: Decimal = Field(
         gt=0,
-        max_digits=10,
-        decimal_places=2
+        max_digits=12,
+        decimal_places=3
     )
 
 

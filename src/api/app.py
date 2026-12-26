@@ -83,6 +83,8 @@ from src.services.payment_gateway import (
     MockPaymentGateway,
     PaymentGateway,
     PaymentGatewayConfig,
+    RazorpayConfig,
+    RazorpayPaymentGateway,
 )
 from src.utils.logger import (
     bind_correlation_context,
@@ -179,9 +181,9 @@ def _resolve_payment_gateway_from_settings(
             raise ValueError(
                 "MockPaymentGateway cannot be configured as default_gateway when APP_ENV='production'"
             )
-        if explicit_gateway is None and provider != "http":
+        if explicit_gateway is None and provider not in {"http", "razorpay"}:
             raise ValueError(
-                "PAYMENT_GATEWAY_PROVIDER must be explicitly set to 'http' when APP_ENV='production' "
+                "PAYMENT_GATEWAY_PROVIDER must be explicitly set to 'http' or 'razorpay' when APP_ENV='production' "
                 "(mock payment gateways are prohibited in production)."
             )
 
@@ -198,9 +200,35 @@ def _resolve_payment_gateway_from_settings(
             allow_localhost_http=allow_localhost,
         )
         return HTTPPaymentGateway(cfg)
+    if provider == "razorpay":
+        raw_timeout = _get_env_or_setting("RAZORPAY_TIMEOUT_SECONDS")
+        timeout_val = float(raw_timeout) if raw_timeout else float(settings.RAZORPAY_TIMEOUT_SECONDS)
+        raw_retries = _get_env_or_setting("RAZORPAY_MAX_RETRIES")
+        max_retries = int(raw_retries) if raw_retries else int(settings.RAZORPAY_MAX_RETRIES)
+        raw_test_mode = _get_env_or_setting("RAZORPAY_TEST_MODE")
+        test_mode = (
+            raw_test_mode.strip().lower() in {"1", "true", "yes", "on"}
+            if raw_test_mode is not None
+            else bool(settings.RAZORPAY_TEST_MODE)
+        )
+        if allow_localhost and not test_mode:
+            raise ValueError("RAZORPAY_TEST_MODE cannot be disabled in non-production environments")
+        rzp_cfg = RazorpayConfig(
+            key_id=_get_env_or_setting("RAZORPAY_KEY_ID") or "",
+            key_secret=_get_env_or_setting("RAZORPAY_KEY_SECRET") or "",
+            base_url=_get_env_or_setting("RAZORPAY_BASE_URL") or settings.RAZORPAY_BASE_URL,
+            test_mode=test_mode,
+            currency=_get_env_or_setting("RAZORPAY_CURRENCY") or settings.RAZORPAY_CURRENCY,
+            timeout_seconds=timeout_val,
+            max_retries=max_retries,
+            allow_localhost_http=allow_localhost,
+        )
+        return RazorpayPaymentGateway(rzp_cfg)
     if provider == "mock":
         return _resolve_mock_gateway_from_env()
-    raise ValueError(f"Unsupported PAYMENT_GATEWAY_PROVIDER '{provider}'; use 'mock' or 'http'")
+    raise ValueError(
+        f"Unsupported PAYMENT_GATEWAY_PROVIDER '{provider}'; use 'mock', 'http', or 'razorpay'"
+    )
 
 
 def _resolve_email_provider_from_settings(
@@ -567,6 +595,7 @@ def create_app(
     app_env: str | None = None,
     webhook_secret: str | None = None,
     webhook_secrets: Sequence[str] | None = None,
+    razorpay_webhook_secret: str | None = None,
     webhook_replay_window_seconds: int | None = None,
     webhook_require_timestamp: bool | None = None,
     cors_allowed_origins: Sequence[str] | None = None,
@@ -690,6 +719,11 @@ def create_app(
             for item in _get_effective_secret_or_setting("VIRA_WEBHOOK_SECRETS").split(",")
             if item.strip()
         ]
+    )
+    resolved_razorpay_webhook_secret = (
+        razorpay_webhook_secret
+        if razorpay_webhook_secret is not None
+        else (_get_effective_secret_or_setting("RAZORPAY_WEBHOOK_SECRET") or None)
     )
     resolved_webhook_window = int(
         webhook_replay_window_seconds
@@ -835,6 +869,20 @@ def create_app(
                     "PAYMENT_GATEWAY_API_KEY": resolved_gateway.config.api_key,
                 }
             )
+        elif isinstance(resolved_gateway, RazorpayPaymentGateway):
+            prod_updates.update(
+                {
+                    "PAYMENT_GATEWAY_PROVIDER": "razorpay",
+                    "RAZORPAY_BASE_URL": resolved_gateway.config.base_url,
+                    "RAZORPAY_KEY_ID": resolved_gateway.config.key_id,
+                    "RAZORPAY_KEY_SECRET": resolved_gateway.config.key_secret,
+                    "RAZORPAY_TEST_MODE": resolved_gateway.config.test_mode,
+                    "RAZORPAY_CURRENCY": resolved_gateway.config.currency,
+                    "RAZORPAY_WEBHOOK_SECRET": resolved_razorpay_webhook_secret,
+                }
+            )
+        elif resolved_razorpay_webhook_secret is not None:
+            prod_updates["RAZORPAY_WEBHOOK_SECRET"] = resolved_razorpay_webhook_secret
         if isinstance(resolved_email_provider, HTTPEmailNotificationProvider):
             prod_updates.update(
                 {
@@ -868,6 +916,11 @@ def create_app(
         worker_webhook_secrets = (
             _parse_csv_setting("VIRA_WEBHOOK_SECRETS", webhook_secrets)
             or resolved_webhook_secrets
+        )
+        worker_razorpay_webhook_secret = (
+            razorpay_webhook_secret
+            if razorpay_webhook_secret is not None
+            else (_get_effective_secret_or_setting("RAZORPAY_WEBHOOK_SECRET") or resolved_razorpay_webhook_secret)
         )
         worker_authenticator = _resolve_worker_authenticator(
             auth_mode=resolved_auth_mode,
@@ -911,6 +964,7 @@ def create_app(
         fastapi_app.state.authenticator = worker_authenticator
         fastapi_app.state.webhook_secret = worker_webhook_secret
         fastapi_app.state.webhook_secrets = worker_webhook_secrets
+        fastapi_app.state.razorpay_webhook_secret = worker_razorpay_webhook_secret
         fastapi_app.state.webhook_replay_window_seconds = resolved_webhook_window
         fastapi_app.state.webhook_require_timestamp = resolved_webhook_require_ts
         fastapi_app.state.trusted_proxy_networks = resolved_trusted_proxy_networks
@@ -1240,6 +1294,8 @@ def create_app(
                 "X-Request-ID",
                 "X-Webhook-Signature",
                 "X-Webhook-Timestamp",
+                "X-Razorpay-Signature",
+                "X-Razorpay-Event-Id",
             ],
             expose_headers=["X-Request-ID"],
         )

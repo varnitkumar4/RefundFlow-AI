@@ -387,6 +387,7 @@ def build_refund_workflow(
             default_session_factory=session_factory,
             default_authorizer=default_authorizer,
             default_email_provider=default_email_provider,
+            default_gateway=default_gateway,
         ),
     )
     builder.add_node(
@@ -914,6 +915,7 @@ def resume_reconciliation(
     ] | None = None,
     gateway_reference: str | None = None,
     escalation_reason: str | None = None,
+    gateway: PaymentGateway | None = None,
     email_provider: NotificationProvider | None = None,
     session_factory: Callable[[], Session] | None = None,
     raw_resume_payload: dict[str, Any] | None = None,
@@ -993,6 +995,7 @@ def resume_reconciliation(
         trusted_reviewer_id=normalized_reviewer,
         authorizer=effective_authorizer,
         approval_authorizer=approval_authorizer,
+        gateway=gateway,
         email_provider=email_provider,
         session_factory=session_factory,
     )

@@ -38,15 +38,51 @@ class UIConfig:
         ".webp",
         ".pdf",
     )
+    auth_mode: str = "dev"
+    oidc_client_id: str | None = None
+    oidc_issuer: str | None = None
+    oidc_auth_endpoint: str | None = None
+    oidc_token_endpoint: str | None = None
+    oidc_end_session_endpoint: str | None = None
+    oidc_redirect_uri: str = "http://127.0.0.1:8501"
+    oidc_scopes: str = "openid profile email"
+
+    @property
+    def is_oidc_enabled(self) -> bool:
+        return (self.auth_mode or "dev").strip().lower() == "oidc"
 
     @classmethod
     def from_env(cls) -> "UIConfig":
         raw_url = (os.getenv("VIRA_API_BASE_URL") or "http://127.0.0.1:8000").strip()
         cleaned_url = raw_url.rstrip("/") or "http://127.0.0.1:8000"
+        raw_mode = (
+            os.getenv("VIRA_UI_AUTH_MODE") or os.getenv("AUTH_MODE") or "dev"
+        ).strip().lower()
         return cls(
             api_base_url=cleaned_url,
             api_timeout_seconds=_read_float_env("VIRA_API_TIMEOUT_SECONDS", 30.0),
             max_evidence_file_bytes=_read_int_env(
                 "VIRA_EVIDENCE_MAX_FILE_BYTES", 5 * 1024 * 1024
             ),
+            auth_mode=raw_mode if raw_mode in {"dev", "oidc"} else "dev",
+            oidc_client_id=(os.getenv("VIRA_OIDC_CLIENT_ID") or os.getenv("OIDC_CLIENT_ID") or "").strip() or None,
+            oidc_issuer=(os.getenv("VIRA_OIDC_ISSUER") or os.getenv("OIDC_ISSUER") or "").strip() or None,
+            oidc_auth_endpoint=(os.getenv("VIRA_OIDC_AUTH_ENDPOINT") or "").strip() or None,
+            oidc_token_endpoint=(os.getenv("VIRA_OIDC_TOKEN_ENDPOINT") or "").strip() or None,
+            oidc_end_session_endpoint=(
+                os.getenv("VIRA_OIDC_END_SESSION_ENDPOINT")
+                or os.getenv("OIDC_END_SESSION_ENDPOINT")
+                or ""
+            ).strip()
+            or None,
+            oidc_redirect_uri=(
+                os.getenv("VIRA_OIDC_REDIRECT_URI")
+                or os.getenv("OIDC_REDIRECT_URI")
+                or "http://127.0.0.1:8501"
+            ).strip(),
+            oidc_scopes=(
+                os.getenv("VIRA_OIDC_SCOPES")
+                or os.getenv("OIDC_SCOPES")
+                or "openid profile email"
+            ).strip(),
         )

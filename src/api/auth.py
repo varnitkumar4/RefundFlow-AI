@@ -97,8 +97,18 @@ class DevTokenAuthenticator:
         return matched
 
 
+CANONICAL_OIDC_ROLES: frozenset[PermittedOIDCRole] = frozenset(
+    {"customer", "human_reviewer", "finance_reviewer", "admin"}
+)
+
+
 class OIDCClaimsMapping(BaseModel):
-    """Explicit server-side mapping from verified OIDC JWT claims to internal roles & IDs."""
+    """Explicit server-side mapping from verified OIDC JWT claims to internal roles & IDs.
+
+    External role names must map explicitly to one of the canonical internal roles
+    (`customer`, `human_reviewer`, `finance_reviewer`, `admin`). Ambiguous aliases such as
+    `operations` or `ops` never auto-escalate to `admin`.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -107,17 +117,24 @@ class OIDCClaimsMapping(BaseModel):
     reviewer_id_claim: str = Field(default="reviewer_id", min_length=1, max_length=128)
     role_map: dict[str, PermittedOIDCRole] = Field(default_factory=dict)
 
-    @field_validator("role_map")
+    @field_validator("role_map", mode="before")
     @classmethod
     def _validate_role_map(
-        cls, value: dict[str, PermittedOIDCRole]
+        cls, value: Any
     ) -> dict[str, PermittedOIDCRole]:
+        if not isinstance(value, Mapping):
+            raise ValueError("OIDC role_map must be a JSON object/mapping")
         cleaned: dict[str, PermittedOIDCRole] = {}
         for ext_role, internal_role in value.items():
             ext_clean = str(ext_role).strip()
             if not ext_clean:
                 raise ValueError("OIDC role_map keys must not be empty")
-            cleaned[ext_clean] = internal_role
+            raw_target = str(internal_role).strip()
+            if raw_target not in CANONICAL_OIDC_ROLES:
+                raise ValueError(
+                    f"Unsupported mapped internal role '{internal_role}'; expected one of customer, human_reviewer, finance_reviewer, admin"
+                )
+            cleaned[ext_clean] = raw_target  # type: ignore[assignment]
         return cleaned
 
 
@@ -251,12 +268,19 @@ class JWKSProvider:
 
 
 def _extract_claim_path(claims: Mapping[str, Any], claim_path: str) -> Any:
-    current: Any = claims
-    for part in claim_path.split("."):
-        if not isinstance(current, Mapping) or part not in current:
-            return None
-        current = current[part]
-    return current
+    """Resolve a dotted claim path (or comma-separated candidate paths) safely."""
+    candidates = [p.strip() for p in claim_path.split(",") if p.strip()]
+    for candidate in candidates:
+        current: Any = claims
+        found = True
+        for part in candidate.split("."):
+            if not isinstance(current, Mapping) or part not in current:
+                found = False
+                break
+            current = current[part]
+        if found and current is not None:
+            return current
+    return None
 
 
 class OIDCJWTAuthenticator:
@@ -396,20 +420,41 @@ class OIDCJWTAuthenticator:
 
         if role == "customer":
             raw_cid = _extract_claim_path(claims, self._mapping.customer_id_claim)
-            if isinstance(raw_cid, bool) or not isinstance(raw_cid, int) or raw_cid <= 0:
+            parsed_cid: int | None = None
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+                parsed_cid = raw_cid
+            elif isinstance(raw_cid, str) and raw_cid.strip().isdigit():
+                candidate_cid = int(raw_cid.strip())
+                if candidate_cid > 0:
+                    parsed_cid = candidate_cid
+            if parsed_cid is None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Verified customer identifier claim is missing or invalid",
                 )
+            # Fail closed on mixed privilege claims (customer + reviewer_id).
+            if _extract_claim_path(claims, self._mapping.reviewer_id_claim) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Conflicting identity claims are not permitted",
+                )
             return AuthenticatedCaller(
                 caller_id=caller_id,
                 role="customer",
-                customer_id=raw_cid,
+                customer_id=parsed_cid,
                 reviewer_id=None,
                 is_dev_auth=False,
             )
 
         if role == "admin":
+            if (
+                _extract_claim_path(claims, self._mapping.customer_id_claim) is not None
+                or _extract_claim_path(claims, self._mapping.reviewer_id_claim) is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Conflicting identity claims are not permitted",
+                )
             return AuthenticatedCaller(
                 caller_id=caller_id,
                 role="admin",

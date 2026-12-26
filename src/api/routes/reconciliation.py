@@ -32,6 +32,7 @@ from src.api.thread_store import WorkflowThreadStoreProtocol
 from src.database.crud.approval import ReviewerAuthorizer
 from src.database.crud.audit import get_audit_logs_by_refund_id
 from src.database.crud.payment_attempt import get_payment_attempts_by_refund_id
+from src.database.crud.refund import get_refund_by_id
 from src.database.models import ReconciliationCase, RefundRequest
 from src.graph.checkpointer import extract_checkpoint_ref
 from src.graph.refund_workflow import resume_reconciliation
@@ -41,6 +42,7 @@ from src.services.manual_reconciliation import (
     ALLOWED_RECONCILIATION_REASONS,
     EVENT_UNAUTHORIZED_RECONCILIATION_ATTEMPT,
     ReconciliationCaseResult,
+    _verify_outcome_against_gateway,
     get_reconciliation_case_by_id,
     reenter_escalated_reconciliation_case,
 )
@@ -177,6 +179,8 @@ def _validate_reconciliation_preconditions(
     verified_outcome: str | None,
     decision: str | None,
     gateway_reference: str | None,
+    gateway: Any = None,
+    require_gateway_lookup: bool = False,
 ) -> None:
     """Validate transition & outcome invariants before resuming LangGraph interrupt().
 
@@ -189,6 +193,54 @@ def _validate_reconciliation_preconditions(
         if gateway_reference and gateway_reference.strip()
         else case_res.gateway_reference
     )
+
+    if action == "resolve" and decision == "payment_succeeded":
+        # Strictly keep finance authorization separate from original HumanApproval authorization.
+        if approval_authorizer is None:
+            raise HTTPException(
+                status_code=403,
+                detail=_error_detail(
+                    "REVIEWER_NOT_AUTHORIZED",
+                    f"Human reviewer authorizer is required to confirm original HumanApproval for refund {case_res.refund_id}.",
+                ),
+            )
+        approval_check = verify_authorized_approval(
+            db,
+            refund_id=case_res.refund_id,
+            authorizer=approval_authorizer,
+        )
+        if not approval_check.is_authorized:
+            raise HTTPException(
+                status_code=403,
+                detail=_error_detail(
+                    "FINANCE_NOT_AUTHORIZED",
+                    f"Cannot confirm refund {case_res.refund_id} succeeded without valid human approval: {approval_check.reason}",
+                ),
+            )
+
+    if action == "verify_outcome" and verified_outcome in {"payment_succeeded", "payment_failed"}:
+        case_row = db.query(ReconciliationCase).filter(ReconciliationCase.case_id == case_res.case_id).first()
+        refund_row = get_refund_by_id(db, case_res.refund_id)
+        raw_attempts = get_payment_attempts_by_refund_id(db, case_res.refund_id)
+        if case_row is not None and refund_row is not None:
+            try:
+                verified_ref = _verify_outcome_against_gateway(
+                    db,
+                    case=case_row,
+                    refund=refund_row,
+                    attempts=raw_attempts,
+                    claimed_outcome=verified_outcome,  # type: ignore[arg-type]
+                    supplied_gateway_reference=gateway_reference,
+                    gateway=gateway,
+                    require_gateway_lookup=require_gateway_lookup,
+                )
+                if verified_ref and not effective_gateway_ref:
+                    effective_gateway_ref = verified_ref
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_error_detail("INVALID_STATUS_TRANSITION", str(exc)),
+                ) from exc
 
     if action == "verify_outcome" and verified_outcome == "payment_succeeded":
         if not attempts:
@@ -209,6 +261,29 @@ def _validate_reconciliation_preconditions(
             )
 
     if action == "resolve":
+        if decision in {"payment_succeeded", "payment_failed", "reject_reconciliation"}:
+            case_row = db.query(ReconciliationCase).filter(ReconciliationCase.case_id == case_res.case_id).first()
+            refund_row = get_refund_by_id(db, case_res.refund_id)
+            raw_attempts = get_payment_attempts_by_refund_id(db, case_res.refund_id)
+            if case_row is not None and refund_row is not None:
+                try:
+                    verified_ref = _verify_outcome_against_gateway(
+                        db,
+                        case=case_row,
+                        refund=refund_row,
+                        attempts=raw_attempts,
+                        claimed_outcome=decision,  # type: ignore[arg-type]
+                        supplied_gateway_reference=gateway_reference,
+                        gateway=gateway,
+                        require_gateway_lookup=require_gateway_lookup,
+                    )
+                    if verified_ref and not effective_gateway_ref:
+                        effective_gateway_ref = verified_ref
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=_error_detail("INVALID_STATUS_TRANSITION", str(exc)),
+                    ) from exc
         if decision == "payment_succeeded":
             if not attempts:
                 raise HTTPException(
@@ -245,28 +320,6 @@ def _validate_reconciliation_preconditions(
                     detail=_error_detail(
                         "INVALID_STATUS_TRANSITION",
                         f"Refund {case_res.refund_id} has {len(unresolved_attempts)} unresolved attempts; cannot resolve as succeeded.",
-                    ),
-                )
-            # Strictly keep finance authorization separate from original HumanApproval authorization.
-            if approval_authorizer is None:
-                raise HTTPException(
-                    status_code=403,
-                    detail=_error_detail(
-                        "REVIEWER_NOT_AUTHORIZED",
-                        f"Human reviewer authorizer is required to confirm original HumanApproval for refund {case_res.refund_id}.",
-                    ),
-                )
-            approval_check = verify_authorized_approval(
-                db,
-                refund_id=case_res.refund_id,
-                authorizer=approval_authorizer,
-            )
-            if not approval_check.is_authorized:
-                raise HTTPException(
-                    status_code=403,
-                    detail=_error_detail(
-                        "FINANCE_NOT_AUTHORIZED",
-                        f"Cannot confirm refund {case_res.refund_id} succeeded without valid human approval: {approval_check.reason}",
                     ),
                 )
         elif decision == "reject_reconciliation":
@@ -375,6 +428,10 @@ def _execute_reconciliation_action(
                 ),
             )
 
+        active_gateway = getattr(request.app.state, "default_gateway", None)
+        require_gw_lookup = bool(
+            active_gateway is None and getattr(request.app.state, "require_configured_gateway", False)
+        )
         _validate_reconciliation_preconditions(
             db=db,
             case_res=case_res,
@@ -384,6 +441,8 @@ def _execute_reconciliation_action(
             verified_outcome=verified_outcome,
             decision=decision,
             gateway_reference=gateway_reference,
+            gateway=active_gateway,
+            require_gateway_lookup=require_gw_lookup,
         )
 
         thread_id, _, cp_available, interrupted, next_nodes = _inspect_thread_state(
@@ -414,6 +473,7 @@ def _execute_reconciliation_action(
                     decision=decision,  # type: ignore[arg-type]
                     gateway_reference=gateway_reference,
                     escalation_reason=escalation_reason,
+                    gateway=active_gateway,
                     email_provider=getattr(request.app.state, "email_provider", None),
                     session_factory=getattr(request.app.state, "session_factory", None),
                 )
@@ -493,7 +553,9 @@ def _execute_reconciliation_action(
                 decision=decision,  # type: ignore[arg-type]
                 gateway_reference=gateway_reference,
                 escalation_reason=escalation_reason,
+                gateway=active_gateway,
                 email_provider=getattr(request.app.state, "email_provider", None),
+                require_gateway_lookup=require_gw_lookup,
             )
         except PermissionError as exc:
             raise HTTPException(
