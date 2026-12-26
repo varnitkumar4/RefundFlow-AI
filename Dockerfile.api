@@ -1,0 +1,49 @@
+FROM python:3.11.9-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    APP_ENV=staging \
+    DEBUG=false \
+    WORKFLOW_CHECKPOINTER_BACKEND=postgres \
+    RATE_LIMIT_ENABLED=true \
+    RATE_LIMIT_BACKEND=postgres \
+    PAYMENT_GATEWAY_PROVIDER=mock \
+    EMAIL_PROVIDER=mock \
+    RAG_EMBEDDING_PROVIDER=mock \
+    RAG_EMBEDDING_DIMENSION=128 \
+    CHROMA_PERSIST_DIRECTORY=/app/chroma_db \
+    CHROMA_POLICY_COLLECTION=refund_policies \
+    DB_POOL_SIZE=2 \
+    DB_MAX_OVERFLOW=3 \
+    WORKFLOW_CHECKPOINTER_POOL_MIN_SIZE=1 \
+    WORKFLOW_CHECKPOINTER_POOL_MAX_SIZE=3 \
+    PORT=8000
+
+WORKDIR /app
+
+RUN addgroup --system vira && adduser --system --ingroup vira vira
+
+COPY requirements-api.txt /app/requirements-api.txt
+RUN pip install --upgrade pip && pip install --no-cache-dir -r /app/requirements-api.txt
+
+COPY alembic.ini /app/alembic.ini
+COPY alembic /app/alembic
+COPY data /app/data
+COPY src /app/src
+
+RUN mkdir -p /app/logs /app/chroma_db \
+    && chown -R vira:vira /app
+
+USER vira
+
+EXPOSE 8000
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.getenv('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health/live', timeout=3)"
+
+# Single worker (--workers 1) fits Render Free 512 MB RAM and avoids local ChromaDB race conditions.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn src.api.app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --timeout-keep-alive 65"]

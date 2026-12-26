@@ -1,0 +1,120 @@
+# Render Free Blueprint for RefundFlow AI (VIRA AI).
+# Uses strictly free-tier Web Services; external free PostgreSQL and HTTPS OIDC provider
+# secrets must be supplied in the Render Dashboard (sync: false). NEVER commit secrets.
+
+services:
+  - type: web
+    name: refundflow-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.api
+    dockerContext: .
+    healthCheckPath: /health/ready
+    envVars:
+      - key: APP_ENV
+        value: staging
+      - key: DEBUG
+        value: "false"
+      - key: AUTH_MODE
+        value: oidc
+      - key: EXPOSE_API_DOCS
+        value: "false"
+      - key: LOG_FORMAT
+        value: json
+      - key: LOG_LEVEL
+        value: INFO
+      - key: WORKFLOW_CHECKPOINTER_BACKEND
+        value: postgres
+      - key: WORKFLOW_CHECKPOINTER_AUTO_SETUP
+        value: "true"
+      - key: WORKFLOW_CHECKPOINTER_POOL_MIN_SIZE
+        value: "1"
+      - key: WORKFLOW_CHECKPOINTER_POOL_MAX_SIZE
+        value: "3"
+      - key: DB_POOL_SIZE
+        value: "2"
+      - key: DB_MAX_OVERFLOW
+        value: "3"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_BACKEND
+        value: postgres
+      - key: RATE_LIMIT_REQUESTS_PER_MINUTE
+        value: "60"
+      - key: WEBHOOK_REQUIRE_TIMESTAMP
+        value: "true"
+      - key: PAYMENT_GATEWAY_PROVIDER
+        value: mock
+      - key: EMAIL_PROVIDER
+        value: mock
+      - key: RAG_EMBEDDING_PROVIDER
+        value: mock
+      - key: RAG_EMBEDDING_DIMENSION
+        value: "128"
+      - key: CHROMA_PERSIST_DIRECTORY
+        value: /app/chroma_db
+      - key: CHROMA_POLICY_COLLECTION
+        value: refund_policies
+      - key: LLM_PROVIDER
+        value: mock
+      - key: GROQ_API_KEY
+        value: placeholder
+      - key: PGSSLMODE
+        value: require
+      - key: POSTGRES_HOST
+        sync: false
+      - key: POSTGRES_PORT
+        value: "5432"
+      - key: POSTGRES_DB
+        sync: false
+      - key: POSTGRES_USER
+        sync: false
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: OIDC_ISSUER
+        sync: false
+      - key: OIDC_AUDIENCE
+        sync: false
+      - key: OIDC_JWKS_URL
+        sync: false
+      - key: OIDC_ROLE_CLAIM
+        value: roles
+      - key: OIDC_ROLE_MAP_JSON
+        sync: false
+      - key: VIRA_AUTHORIZED_REVIEWERS
+        sync: false
+      - key: VIRA_AUTHORIZED_FINANCE_REVIEWERS
+        sync: false
+      - key: VIRA_AUTHORIZED_OPS_USERS
+        sync: false
+      - key: VIRA_WEBHOOK_SECRET
+        generateValue: true
+      - key: TRUSTED_HOSTS
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+
+  - type: web
+    name: refundflow-ui
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.ui
+    dockerContext: .
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: VIRA_API_BASE_URL
+        sync: false
+      - key: VIRA_API_TIMEOUT_SECONDS
+        value: "60"
+      - key: VIRA_UI_AUTH_MODE
+        value: oidc
+      - key: VIRA_OIDC_CLIENT_ID
+        sync: false
+      - key: VIRA_OIDC_ISSUER
+        sync: false
+      - key: VIRA_OIDC_REDIRECT_URI
+        sync: false
+      - key: VIRA_OIDC_END_SESSION_ENDPOINT
+        sync: false
+      - key: VIRA_OIDC_SCOPES
+        value: "openid profile email"

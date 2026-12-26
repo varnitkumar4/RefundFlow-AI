@@ -1,0 +1,39 @@
+FROM python:3.11.9-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    VIRA_API_BASE_URL=http://127.0.0.1:8000 \
+    VIRA_API_TIMEOUT_SECONDS=60 \
+    VIRA_UI_AUTH_MODE=oidc \
+    STREAMLIT_SERVER_HEADLESS=true \
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS=false \
+    PORT=8501
+
+WORKDIR /app
+
+RUN addgroup --system vira && adduser --system --ingroup vira vira
+
+COPY requirements-ui.txt /app/requirements-ui.txt
+RUN pip install --upgrade pip && pip install --no-cache-dir -r /app/requirements-ui.txt
+
+COPY app.py /app/app.py
+COPY src/__init__.py /app/src/__init__.py
+COPY src/config /app/src/config
+COPY src/ui /app/src/ui
+COPY src/utils /app/src/utils
+
+RUN mkdir -p /app/logs \
+    && chown -R vira:vira /app
+
+USER vira
+
+EXPOSE 8501
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.getenv('PORT', '8501'); urllib.request.urlopen(f'http://127.0.0.1:{port}/_stcore/health', timeout=3)"
+
+CMD ["sh", "-c", "exec streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-8501} --server.headless=true --browser.gatherUsageStats=false"]
