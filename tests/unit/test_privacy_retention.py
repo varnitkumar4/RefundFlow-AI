@@ -9,7 +9,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from src.database.crud.audit import get_audit_logs_by_refund_id
-from src.database.crud.customer import create_customer, get_customer_by_id
+from src.database.crud.customer import (
+    CustomerIdentityConflictError,
+    create_customer,
+    get_customer_by_id,
+    get_or_create_customer_by_oidc_sub,
+)
 from src.database.crud.order import create_order
 from src.database.crud.payment import create_payment
 from src.database.crud.payment_attempt import create_payment_attempt
@@ -537,3 +542,41 @@ def test_free_text_modes_rollback_alert_cleanup_and_no_log_pii_leakage(sqlite_db
     assert pruned_alerts.pruned_count == 1
     assert db.query(OperationalAlertRecord).filter_by(dedup_key="alert-old-delivered").first() is None
     assert db.query(OperationalAlertRecord).filter_by(dedup_key="alert-old-pending").first() is not None
+
+
+def test_anonymize_customer_redacts_oidc_sub_and_blocks_reregistration(sqlite_db):
+    db, _ = sqlite_db
+    cust = get_or_create_customer_by_oidc_sub(
+        db,
+        sub="auth0|privacy-oidc-user-42",
+        email="oidc.privacy@example.com",
+        email_verified=True,
+        name="OIDC Privacy User",
+    )
+    res = anonymize_customer_pii(
+        db,
+        customer_id=cust.customer_id,
+        actor_id="privacy_officer",
+        authorizer=lambda aid: aid == "privacy_officer",
+        policy_config=RetentionPolicyConfig(
+            legal_policy_approved=True,
+            policy_reference="CORP-PRIV-OIDC-01",
+        ),
+        dry_run=False,
+    )
+    assert res.executed is True
+    db.expire_all()
+    refetched = get_customer_by_id(db, cust.customer_id)
+    assert refetched.oidc_sub is not None
+    assert refetched.oidc_sub.startswith("redacted:")
+    assert "auth0|privacy-oidc-user-42" not in refetched.oidc_sub
+
+    # Same Auth0 sub cannot log back in or re-register a new customer_id
+    with pytest.raises(CustomerIdentityConflictError):
+        get_or_create_customer_by_oidc_sub(
+            db,
+            sub="auth0|privacy-oidc-user-42",
+            email="oidc.privacy@example.com",
+            email_verified=True,
+            name="OIDC Privacy User",
+        )

@@ -1,14 +1,22 @@
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
 
 from src.database.connection import SessionLocal
 from src.database.crud.customer import (
+    CustomerIdentityConflictError,
+    UnverifiedCustomerEmailError,
     create_customer,
-    get_customer_by_id,
-    get_customer_by_email,
-    update_customer,
     delete_customer,
+    get_customer_by_email,
+    get_customer_by_id,
+    get_customer_by_oidc_sub,
+    get_or_create_customer_by_oidc_sub,
+    update_customer,
 )
+from src.database.models import Base
 from src.schemas.customer import CustomerCreate
 
 
@@ -115,3 +123,134 @@ def test_delete_customer(db):
 
     assert result is True
     assert get_customer_by_id(db, customer_id) is None
+
+
+def test_case_insensitive_duplicate_email_blocked_and_jit_oidc_crud():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    s1 = Session()
+    try:
+        c1 = create_customer(
+            s1,
+            CustomerCreate(name="Alice Existing", email="Alice.Existing@Example.COM"),
+        )
+        assert c1.email == "alice.existing@example.com"
+        assert get_customer_by_email(s1, "ALICE.EXISTING@example.com").customer_id == c1.customer_id
+
+        with pytest.raises(IntegrityError):
+            create_customer(
+                s1,
+                CustomerCreate(name="Alice Duplicate", email="alice.existing@example.com"),
+            )
+        s1.rollback()
+
+        # Never link existing customer solely by email
+        with pytest.raises(CustomerIdentityConflictError):
+            get_or_create_customer_by_oidc_sub(
+                s1,
+                sub="auth0|victim-sub",
+                email="Alice.Existing@Example.com",
+                email_verified=True,
+                name="Alice Attacker",
+            )
+        assert get_customer_by_oidc_sub(s1, "auth0|victim-sub") is None
+
+        # Reject unverified email
+        with pytest.raises(UnverifiedCustomerEmailError):
+            get_or_create_customer_by_oidc_sub(
+                s1,
+                sub="auth0|unverified-1",
+                email="unverified@example.com",
+                email_verified=False,
+                name="Unverified",
+            )
+        with pytest.raises(UnverifiedCustomerEmailError):
+            get_or_create_customer_by_oidc_sub(
+                s1,
+                sub="auth0|unverified-2",
+                email="unverified2@example.com",
+                email_verified="true",
+                name="String Bool",
+            )
+
+        # First login provisions; repeat login returns same customer_id
+        created = get_or_create_customer_by_oidc_sub(
+            s1,
+            sub="auth0|jit-user-1",
+            email="JIT.User@Example.com",
+            email_verified=True,
+            name="JIT User",
+        )
+        assert created.oidc_sub == "auth0|jit-user-1"
+        assert created.email == "jit.user@example.com"
+
+        repeat = get_or_create_customer_by_oidc_sub(
+            s1,
+            sub="auth0|jit-user-1",
+            email="jit.user@example.com",
+            email_verified=True,
+            name="Ignored New Name",
+        )
+        assert repeat.customer_id == created.customer_id
+
+        # Same email with a different oidc_sub fails closed
+        with pytest.raises(CustomerIdentityConflictError):
+            get_or_create_customer_by_oidc_sub(
+                s1,
+                sub="auth0|different-sub",
+                email="jit.user@example.com",
+                email_verified=True,
+                name="Other User",
+            )
+    finally:
+        s1.close()
+        engine.dispose()
+
+
+def test_get_or_create_customer_by_oidc_sub_recovers_from_concurrent_insert_race():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    s = Session()
+    try:
+        winner = get_or_create_customer_by_oidc_sub(
+            s,
+            sub="auth0|race-user",
+            email="race@example.com",
+            email_verified=True,
+            name="Winner",
+        )
+
+        # Simulate a stale read seeing None before INSERT, triggering IntegrityError inside savepoint
+        orig_lookup = __import__(
+            "src.database.crud.customer", fromlist=["get_customer_by_oidc_sub"]
+        )
+        calls = {"n": 0}
+        real_fn = orig_lookup.get_customer_by_oidc_sub
+
+        def _racy_lookup(db_sess, sub_val):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return None
+            return real_fn(db_sess, sub_val)
+
+        orig_get_email = orig_lookup.get_customer_by_email
+        orig_lookup.get_customer_by_oidc_sub = _racy_lookup
+        orig_lookup.get_customer_by_email = lambda _db, _email: None
+        try:
+            recovered = get_or_create_customer_by_oidc_sub(
+                s,
+                sub="auth0|race-user",
+                email="race@example.com",
+                email_verified=True,
+                name="Loser Thread",
+            )
+        finally:
+            orig_lookup.get_customer_by_oidc_sub = real_fn
+            orig_lookup.get_customer_by_email = orig_get_email
+
+        assert recovered.customer_id == winner.customer_id
+    finally:
+        s.close()
+        engine.dispose()

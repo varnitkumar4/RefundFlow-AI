@@ -23,6 +23,12 @@ from src.database.crud.approval import (
     ReviewerAuthorizer,
     _validate_human_reviewer_identity,
 )
+from src.database.crud.customer import (
+    CustomerIdentityConflictError,
+    CustomerOnboardingError,
+    UnverifiedCustomerEmailError,
+    get_or_create_customer_by_oidc_sub,
+)
 from src.services.approval_service import DEFAULT_REVIEW_QUEUE_ID
 from src.utils.logger import get_logger
 
@@ -83,6 +89,7 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
 def get_current_caller(
     request: Request,
     authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
 ) -> AuthenticatedCaller:
     """Fail-closed authentication dependency overridable cleanly in FastAPI tests."""
 
@@ -93,7 +100,39 @@ def get_current_caller(
             detail="Authentication provider is not configured (fail-closed)",
         )
     token = _extract_bearer_token(authorization)
-    return authenticator.authenticate(token)
+    caller = authenticator.authenticate(token)
+    if caller.role == "customer" and not caller.is_dev_auth and caller.customer_id is None:
+        try:
+            customer = get_or_create_customer_by_oidc_sub(
+                db,
+                sub=caller.caller_id,
+                email=caller.oidc_email,
+                email_verified=caller.oidc_email_verified,
+                name=caller.oidc_name,
+            )
+        except UnverifiedCustomerEmailError as exc:
+            logger.warning("Rejected OIDC customer onboarding: unverified or invalid email")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Verified email is required for customer onboarding",
+            ) from exc
+        except (CustomerIdentityConflictError, CustomerOnboardingError) as exc:
+            logger.warning(
+                "Rejected OIDC customer onboarding (%s): manual verification required",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Customer account verification or manual linking is required",
+            ) from exc
+        return AuthenticatedCaller(
+            caller_id=caller.caller_id,
+            role="customer",
+            customer_id=customer.customer_id,
+            reviewer_id=None,
+            is_dev_auth=False,
+        )
+    return caller
 
 
 def require_customer_caller(

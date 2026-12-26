@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.database.crud.approval import ReviewerAuthorizer, _validate_human_reviewer_identity
-from src.database.crud.customer import get_customer_by_id
+from src.database.crud.customer import anonymized_oidc_sub_tombstone, get_customer_by_id
 from src.database.models import (
     AuditLog,
     Customer,
@@ -105,7 +105,7 @@ DATA_CLASSIFICATION_INVENTORY: tuple[TablePrivacyClassification, ...] = (
         contains_payment_references=False,
         contains_financial_audit_data=False,
         contains_workflow_snapshots=False,
-        sensitive_fields=("name", "email"),
+        sensitive_fields=("name", "email", "oidc_sub"),
         anonymizable_on_approved_request=True,
         deletable_after_retention=False,
         notes="Replace direct identifiers in-place after terminal closure & legal approval; never drop FK target.",
@@ -800,6 +800,7 @@ def anonymize_customer_pii(
         orig_email = locked_cust.email
         locked_cust.name = anon_name
         locked_cust.email = anon_email
+        locked_cust.oidc_sub = anonymized_oidc_sub_tombstone(locked_cust.oidc_sub)
 
         for notif in notifications:
             notif.recipient = anon_email

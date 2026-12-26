@@ -40,6 +40,9 @@ class AuthenticatedCaller(BaseModel):
     customer_id: int | None = None
     reviewer_id: str | None = None
     is_dev_auth: bool = False
+    oidc_email: str | None = Field(default=None, repr=False, exclude=True)
+    oidc_email_verified: bool | None = Field(default=None, repr=False, exclude=True)
+    oidc_name: str | None = Field(default=None, repr=False, exclude=True)
 
 
 @runtime_checkable
@@ -115,6 +118,13 @@ class OIDCClaimsMapping(BaseModel):
     role_claim: str = Field(default="roles", min_length=1, max_length=128)
     customer_id_claim: str = Field(default="customer_id", min_length=1, max_length=128)
     reviewer_id_claim: str = Field(default="reviewer_id", min_length=1, max_length=128)
+    email_claim: str = Field(default="https://refundflow-ai/email,email", min_length=1, max_length=128)
+    email_verified_claim: str = Field(
+        default="https://refundflow-ai/email_verified,email_verified",
+        min_length=1,
+        max_length=128,
+    )
+    name_claim: str = Field(default="https://refundflow-ai/name,name", min_length=1, max_length=128)
     role_map: dict[str, PermittedOIDCRole] = Field(default_factory=dict)
 
     @field_validator("role_map", mode="before")
@@ -296,6 +306,7 @@ class OIDCJWTAuthenticator:
         claims_mapping: OIDCClaimsMapping | None = None,
         clock_skew_seconds: int = 30,
         allow_localhost_http: bool = False,
+        allow_jit_customer_onboarding: bool = False,
     ) -> None:
         clean_issuer, clean_audience = validate_oidc_issuer_and_audience(
             issuer,
@@ -319,6 +330,7 @@ class OIDCJWTAuthenticator:
         self._allowed_algorithms = validated_algs
         self._mapping = mapping
         self._clock_skew_seconds = validated_skew
+        self._allow_jit_customer_onboarding = bool(allow_jit_customer_onboarding)
 
     def _resolve_role(self, claims: Mapping[str, Any]) -> PermittedOIDCRole:
         raw_roles = _extract_claim_path(claims, self._mapping.role_claim)
@@ -419,31 +431,75 @@ class OIDCJWTAuthenticator:
         role = self._resolve_role(claims)
 
         if role == "customer":
-            raw_cid = _extract_claim_path(claims, self._mapping.customer_id_claim)
-            parsed_cid: int | None = None
-            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
-                parsed_cid = raw_cid
-            elif isinstance(raw_cid, str) and raw_cid.strip().isdigit():
-                candidate_cid = int(raw_cid.strip())
-                if candidate_cid > 0:
-                    parsed_cid = candidate_cid
-            if parsed_cid is None:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Verified customer identifier claim is missing or invalid",
-                )
             # Fail closed on mixed privilege claims (customer + reviewer_id).
             if _extract_claim_path(claims, self._mapping.reviewer_id_claim) is not None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Conflicting identity claims are not permitted",
                 )
+
+            raw_cid = _extract_claim_path(claims, self._mapping.customer_id_claim)
+            if raw_cid is not None:
+                parsed_cid: int | None = None
+                if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+                    parsed_cid = raw_cid
+                elif isinstance(raw_cid, str) and raw_cid.strip().isdigit():
+                    candidate_cid = int(raw_cid.strip())
+                    if candidate_cid > 0:
+                        parsed_cid = candidate_cid
+                if parsed_cid is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Verified customer identifier claim is missing or invalid",
+                    )
+                return AuthenticatedCaller(
+                    caller_id=caller_id,
+                    role="customer",
+                    customer_id=parsed_cid,
+                    reviewer_id=None,
+                    is_dev_auth=False,
+                )
+
+            if not self._allow_jit_customer_onboarding:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Verified customer identifier claim is missing or invalid",
+                )
+
+            raw_email = _extract_claim_path(claims, self._mapping.email_claim)
+            raw_email_verified = _extract_claim_path(claims, self._mapping.email_verified_claim)
+            raw_name = _extract_claim_path(claims, self._mapping.name_claim)
+
+            if raw_email_verified is False:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Verified email is required for customer onboarding",
+                )
+            if raw_email_verified is not None and raw_email_verified is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Verified email claim must be a boolean true",
+                )
+
+            clean_email = (
+                raw_email.strip().lower()
+                if isinstance(raw_email, str) and raw_email.strip()
+                else None
+            )
+            clean_name = (
+                raw_name.strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else None
+            )
             return AuthenticatedCaller(
                 caller_id=caller_id,
                 role="customer",
-                customer_id=parsed_cid,
+                customer_id=None,
                 reviewer_id=None,
                 is_dev_auth=False,
+                oidc_email=clean_email,
+                oidc_email_verified=raw_email_verified if isinstance(raw_email_verified, bool) else None,
+                oidc_name=clean_name,
             )
 
         if role == "admin":

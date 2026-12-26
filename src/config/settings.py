@@ -359,6 +359,10 @@ class Settings(BaseSettings):
     OIDC_ROLE_CLAIM: str = "roles"
     OIDC_CUSTOMER_ID_CLAIM: str = "customer_id"
     OIDC_REVIEWER_ID_CLAIM: str = "reviewer_id"
+    OIDC_EMAIL_CLAIM: str = "https://refundflow-ai/email,email"
+    OIDC_EMAIL_VERIFIED_CLAIM: str = "https://refundflow-ai/email_verified,email_verified"
+    OIDC_NAME_CLAIM: str = "https://refundflow-ai/name,name"
+    OIDC_JIT_CUSTOMER_ONBOARDING: bool = True
     OIDC_ROLE_MAP_JSON: str | None = None
     OIDC_CLIENT_ID: str | None = None
     OIDC_CLIENT_SECRET: str | None = None

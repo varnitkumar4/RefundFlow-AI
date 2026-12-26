@@ -353,11 +353,12 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
                 )
             )
 
-        # Compatible 2-decimal NULL-currency rows allow lossless downgrade -> upgrade cleanly
-        _run_alembic("downgrade", "-1")
+        # Compatible 2-decimal NULL-currency rows allow lossless downgrade through d4e5f6a7b8c9 -> c3d4e5f6a7b8
+        _run_alembic("downgrade", "c3d4e5f6a7b8")
         _run_alembic("upgrade", "head")
 
-        # 3-decimal amount MUST block downgrade fail-closed without silent rounding
+        # 3-decimal amount MUST block downgrade of d4e5f6a7b8c9 fail-closed without silent rounding
+        _run_alembic("downgrade", "d4e5f6a7b8c9")
         with mig_engine.begin() as conn:
             conn.execute(
                 text("UPDATE refund_requests SET refund_amount = 12.345 WHERE refund_id = 1")
@@ -380,7 +381,7 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
             assert ver == "d4e5f6a7b8c9"
 
-        # Non-NULL PaymentTransaction.currency MUST also block downgrade fail-closed
+        # Non-NULL PaymentTransaction.currency MUST also block downgrade of d4e5f6a7b8c9 fail-closed
         with mig_engine.begin() as conn:
             conn.execute(text("UPDATE refund_requests SET refund_amount = 12.34 WHERE refund_id = 1"))
             conn.execute(text("UPDATE payment_transactions SET currency = 'USD' WHERE transaction_id = 1"))
@@ -403,6 +404,32 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
             assert curr_val == "USD"
             ver2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
             assert ver2 == "d4e5f6a7b8c9"
+
+        # Non-NULL Customer.oidc_sub MUST block downgrade of e5f6a7b8c9d0 fail-closed
+        _run_alembic("upgrade", "head")
+        with mig_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE customers SET oidc_sub = 'auth0|dr-guard-1' WHERE customer_id = 1")
+            )
+        proc_bad_sub = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc_bad_sub.returncode != 0
+        assert "Refusing unsafe downgrade of e5f6a7b8c9d0" in proc_bad_sub.stdout
+        with mig_engine.connect() as conn:
+            sub_val = conn.execute(
+                text("SELECT oidc_sub FROM customers WHERE customer_id = 1")
+            ).scalar()
+            assert sub_val == "auth0|dr-guard-1"
+            ver3 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver3 == "e5f6a7b8c9d0"
     finally:
         if mig_engine is not None:
             mig_engine.dispose()

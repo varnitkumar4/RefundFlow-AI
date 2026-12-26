@@ -628,3 +628,60 @@ def test_oidc_jwks_https_enforcement_and_settings_fail_closed_validation(monkeyp
     assert JWKSProvider(jwks_url="http://127.0.0.1:8080/jwks.json", allow_localhost_http=True)
     with pytest.raises(ValueError):
         JWKSProvider(jwks_url="https://idp.example.com/jwks.json", timeout_seconds=-1.0)
+
+
+def test_oidc_jit_claim_extraction_auth0_dotless_namespace_and_fail_closed_checks():
+    priv1, jwk1 = _generate_rsa_jwk("key-auth0-1")
+    provider = JWKSProvider(jwks_fetcher=lambda: {"keys": [jwk1]}, cache_ttl_seconds=300)
+    mapping = OIDCClaimsMapping(
+        role_claim="https://refundflow-ai/roles",
+        customer_id_claim="customer_id",
+        reviewer_id_claim="reviewer_id",
+        email_claim="https://refundflow-ai/email,email",
+        email_verified_claim="https://refundflow-ai/email_verified,email_verified",
+        name_claim="https://refundflow-ai/name,name",
+        role_map={"customer": "customer"},
+    )
+    auth = OIDCJWTAuthenticator(
+        issuer="https://tenant.auth0.com/",
+        audience="https://api.refundflow-ai",
+        jwks_provider=provider,
+        allowed_algorithms=("RS256",),
+        claims_mapping=mapping,
+        allow_jit_customer_onboarding=True,
+    )
+
+    now = datetime.now(timezone.utc)
+    base = {
+        "sub": "auth0|new-user-1",
+        "iss": "https://tenant.auth0.com/",
+        "aud": "https://api.refundflow-ai",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=10)).timestamp()),
+        "https://refundflow-ai/roles": ["customer"],
+        "https://refundflow-ai/email": "New.User@Example.com",
+        "https://refundflow-ai/email_verified": True,
+        "https://refundflow-ai/name": "New User",
+    }
+    tok = jwt.encode(base, priv1, algorithm="RS256", headers={"kid": "key-auth0-1"})
+    caller = auth.authenticate(tok)
+    assert caller.caller_id == "auth0|new-user-1"
+    assert caller.role == "customer"
+    assert caller.customer_id is None
+    assert caller.oidc_email == "new.user@example.com"
+    assert caller.oidc_email_verified is True
+    assert caller.oidc_name == "New User"
+
+    # Reject email_verified=False, string "true", mixed reviewer_id, and unmapped privileged roles
+    for bad_claims in (
+        {"https://refundflow-ai/email_verified": False},
+        {"https://refundflow-ai/email_verified": "true"},
+        {"reviewer_id": "alice_rev"},
+        {"https://refundflow-ai/roles": ["admin"]},
+        {"https://refundflow-ai/roles": ["human_reviewer"]},
+    ):
+        bad_payload = {**base, **bad_claims}
+        bad_tok = jwt.encode(bad_payload, priv1, algorithm="RS256", headers={"kid": "key-auth0-1"})
+        with pytest.raises(HTTPException) as exc:
+            auth.authenticate(bad_tok)
+        assert exc.value.status_code == 403

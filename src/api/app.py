@@ -550,8 +550,16 @@ def _resolve_oidc_authenticator_from_env(*, app_env: str) -> OIDCJWTAuthenticato
         reviewer_id_claim=(
             _get_env_or_setting("OIDC_REVIEWER_ID_CLAIM") or settings.OIDC_REVIEWER_ID_CLAIM
         ),
+        email_claim=_get_env_or_setting("OIDC_EMAIL_CLAIM") or settings.OIDC_EMAIL_CLAIM,
+        email_verified_claim=(
+            _get_env_or_setting("OIDC_EMAIL_VERIFIED_CLAIM")
+            or settings.OIDC_EMAIL_VERIFIED_CLAIM
+        ),
+        name_claim=_get_env_or_setting("OIDC_NAME_CLAIM") or settings.OIDC_NAME_CLAIM,
         role_map=parsed_role_map,
     )
+    jit_setting = _parse_bool_env_or_setting("OIDC_JIT_CUSTOMER_ONBOARDING")
+    allow_jit = settings.OIDC_JIT_CUSTOMER_ONBOARDING if jit_setting is None else jit_setting
     return OIDCJWTAuthenticator(
         issuer=issuer,
         audience=audience,
@@ -560,6 +568,7 @@ def _resolve_oidc_authenticator_from_env(*, app_env: str) -> OIDCJWTAuthenticato
         claims_mapping=claims_mapping,
         clock_skew_seconds=skew_s,
         allow_localhost_http=allow_localhost_http,
+        allow_jit_customer_onboarding=allow_jit,
     )
 
 

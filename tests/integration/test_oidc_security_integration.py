@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -443,3 +444,251 @@ def test_oidc_jwt_e2e_jwks_rotation_webhook_replay_and_shared_postgres_rate_limi
         server.shutdown()
         server.server_close()
         _cleanup(db, created_customers, created_orders, rate_keys_used)
+
+
+def test_oidc_jit_customer_onboarding_lifecycle_and_concurrency(db, tmp_path, monkeypatch):
+    persist_dir, col, provider = _setup_indexed_chroma(tmp_path)
+    created_customers: list[int] = []
+    created_orders: list[int] = []
+
+    priv1, jwk1 = _gen_rsa_jwk("auth0-key-1")
+
+    class _MockJWKSHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/.well-known/jwks.json":
+                body = json.dumps({"keys": [jwk1]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockJWKSHandler)
+    jwks_port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        unlinked_email = f"unlinked.{uuid.uuid4().hex[:8]}@example.com"
+        unlinked_cust = create_customer(
+            db,
+            CustomerCreate(name="Legacy Unlinked", email=unlinked_email),
+        )
+        other_cust = create_customer(
+            db,
+            CustomerCreate(
+                name="Other Customer",
+                email=f"other.{uuid.uuid4().hex[:8]}@example.com",
+            ),
+        )
+        created_customers.extend([unlinked_cust.customer_id, other_cust.customer_id])
+        other_order = create_order(
+            db,
+            OrderCreate(customer_id=other_cust.customer_id, total_amount=Decimal("50.00")),
+        )
+        created_orders.append(other_order.order_id)
+        other_pay = create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=other_order.order_id,
+                payment_amount=Decimal("50.00"),
+                payment_method="card",
+                payment_status="completed",
+            ),
+        )
+        db.commit()
+
+        issuer = "https://mock-auth0.refundflow.test/"
+        audience = "https://api.refundflow-ai"
+        monkeypatch.setenv("AUTH_MODE", "oidc")
+        monkeypatch.setenv("OIDC_ISSUER", issuer)
+        monkeypatch.setenv("OIDC_AUDIENCE", audience)
+        monkeypatch.setenv("OIDC_JWKS_URL", f"http://127.0.0.1:{jwks_port}/.well-known/jwks.json")
+        monkeypatch.setenv("OIDC_ALGORITHMS", "RS256")
+        monkeypatch.setenv("OIDC_ROLE_CLAIM", "https://refundflow-ai/roles")
+        monkeypatch.setenv("OIDC_EMAIL_CLAIM", "https://refundflow-ai/email,email")
+        monkeypatch.setenv(
+            "OIDC_EMAIL_VERIFIED_CLAIM",
+            "https://refundflow-ai/email_verified,email_verified",
+        )
+        monkeypatch.setenv("OIDC_NAME_CLAIM", "https://refundflow-ai/name,name")
+        monkeypatch.setenv("OIDC_JIT_CUSTOMER_ONBOARDING", "true")
+        monkeypatch.setenv(
+            "OIDC_ROLE_MAP_JSON",
+            json.dumps(
+                {
+                    "customer": "customer",
+                    "human_reviewer": "human_reviewer",
+                    "finance_reviewer": "finance_reviewer",
+                }
+            ),
+        )
+        monkeypatch.setenv("VIRA_AUTHORIZED_REVIEWERS", "alice_reviewer")
+        monkeypatch.setenv("VIRA_AUTHORIZED_FINANCE_REVIEWERS", "fin_alice")
+        monkeypatch.setenv("VIRA_AUTHORIZED_OPS_USERS", "ops-admin-sub")
+
+        def _sign_auth0(*, sub: str, roles: list[str], extra: dict | None = None) -> str:
+            now = datetime.now(timezone.utc)
+            payload = {
+                "sub": sub,
+                "iss": issuer,
+                "aud": audience,
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+                "https://refundflow-ai/roles": roles,
+                **(extra or {}),
+            }
+            return jwt.encode(payload, priv1, algorithm="RS256", headers={"kid": "auth0-key-1"})
+
+        app = create_app(
+            session_factory=SessionLocal,
+            auth_mode="oidc",
+            persist_directory=persist_dir,
+            collection_name=col,
+            embedding_provider=provider,
+            min_similarity=0.2,
+            auto_index_policies=False,
+            checkpointer_backend="postgres",
+            rate_limit_enabled=False,
+        )
+
+        with TestClient(app) as client:
+            # 1. First login creates PostgreSQL Customer via verified sub + email_verified=True
+            jit_sub = f"auth0|cust-{uuid.uuid4().hex[:10]}"
+            jit_email = f"JIT.Cust.{uuid.uuid4().hex[:6]}@Example.COM"
+            tok_first = _sign_auth0(
+                sub=jit_sub,
+                roles=["customer"],
+                extra={
+                    "https://refundflow-ai/email": jit_email,
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "JIT Customer",
+                },
+            )
+            r1 = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_first}"})
+            assert r1.status_code == 200
+            body1 = r1.json()
+            assert body1["caller_id"] == jit_sub
+            assert body1["role"] == "customer"
+            jit_cid = body1["customer_id"]
+            assert isinstance(jit_cid, int) and jit_cid > 0
+            created_customers.append(jit_cid)
+
+            # 2. Repeat login returns identical customer_id without creating duplicate rows
+            r2 = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_first}"})
+            assert r2.status_code == 200
+            assert r2.json()["customer_id"] == jit_cid
+            assert db.query(Customer).filter(Customer.oidc_sub == jit_sub).count() == 1
+
+            # 3. Unverified email fails closed (403) and inserts zero rows
+            unv_sub = f"auth0|unv-{uuid.uuid4().hex[:8]}"
+            unv_email = f"unv.{uuid.uuid4().hex[:6]}@example.com"
+            tok_unv = _sign_auth0(
+                sub=unv_sub,
+                roles=["customer"],
+                extra={
+                    "https://refundflow-ai/email": unv_email,
+                    "https://refundflow-ai/email_verified": False,
+                    "https://refundflow-ai/name": "Unverified",
+                },
+            )
+            assert (
+                client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_unv}"}).status_code
+                == 403
+            )
+            assert db.query(Customer).filter(Customer.oidc_sub == unv_sub).count() == 0
+
+            # 4. Pre-existing email with oidc_sub=None (even mixed case) is NEVER auto-linked
+            tok_collision = _sign_auth0(
+                sub=f"auth0|takeover-{uuid.uuid4().hex[:8]}",
+                roles=["customer"],
+                extra={
+                    "https://refundflow-ai/email": unlinked_email.upper(),
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "Takeover Attempt",
+                },
+            )
+            assert (
+                client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_collision}"}).status_code
+                == 403
+            )
+            db.expire_all()
+            assert db.query(Customer).filter(Customer.customer_id == unlinked_cust.customer_id).one().oidc_sub is None
+
+            # 5. Concurrent first-login requests for the exact same sub resolve to one single customer_id
+            conc_sub = f"auth0|conc-{uuid.uuid4().hex[:10]}"
+            conc_email = f"conc.{uuid.uuid4().hex[:6]}@example.com"
+            tok_conc = _sign_auth0(
+                sub=conc_sub,
+                roles=["customer"],
+                extra={
+                    "https://refundflow-ai/email": conc_email,
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "Concurrent User",
+                },
+            )
+
+            def _hit_auth_me():
+                return client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_conc}"})
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                responses = list(pool.map(lambda _i: _hit_auth_me(), range(4)))
+            assert all(resp.status_code == 200 for resp in responses)
+            conc_ids = {resp.json()["customer_id"] for resp in responses}
+            assert len(conc_ids) == 1
+            conc_cid = next(iter(conc_ids))
+            created_customers.append(conc_cid)
+            assert db.query(Customer).filter(Customer.oidc_sub == conc_sub).count() == 1
+
+            # 6. Unauthorized role claims rejected; browser-supplied customer_id rejected; order ownership enforced
+            for bad_role in ("admin", "ops", "superadmin"):
+                tok_bad_role = _sign_auth0(sub=f"auth0|esc-{bad_role}", roles=[bad_role])
+                assert (
+                    client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_bad_role}"}).status_code
+                    == 403
+                )
+            tok_rev_no_id = _sign_auth0(sub="auth0|no-rid", roles=["human_reviewer"])
+            assert (
+                client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_rev_no_id}"}).status_code
+                == 403
+            )
+
+            # Browser payload cannot inject customer_id (422 extra="forbid")
+            assert (
+                client.post(
+                    "/api/v1/refunds",
+                    headers={"Authorization": f"Bearer {tok_first}"},
+                    json={
+                        "customer_id": other_cust.customer_id,
+                        "order_id": other_order.order_id,
+                        "transaction_id": other_pay.transaction_id,
+                        "refund_amount": "10.00",
+                        "refund_reason": "Injected customer_id attempt",
+                    },
+                ).status_code
+                == 422
+            )
+            # Ownership check prevents accessing another customer's order (403)
+            assert (
+                client.post(
+                    "/api/v1/refunds",
+                    headers={"Authorization": f"Bearer {tok_first}"},
+                    json={
+                        "order_id": other_order.order_id,
+                        "transaction_id": other_pay.transaction_id,
+                        "refund_amount": "10.00",
+                        "refund_reason": "Cross-customer refund attempt",
+                    },
+                ).status_code
+                == 403
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        _cleanup(db, created_customers, created_orders)

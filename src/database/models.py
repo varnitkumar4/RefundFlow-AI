@@ -24,6 +24,9 @@ class Base(DeclarativeBase):
 
 class Customer(Base):
     __tablename__ = "customers"
+    __table_args__ = (
+        Index("uq_customers_lower_email", text("lower(email)"), unique=True),
+    )
 
     customer_id: Mapped[int] = mapped_column(
         primary_key=True,
@@ -40,6 +43,13 @@ class Customer(Base):
         unique=True,
         index=True,
         nullable=False
+    )
+
+    oidc_sub: Mapped[str | None] = mapped_column(
+        String(255),
+        unique=True,
+        index=True,
+        nullable=True,
     )
 
 
