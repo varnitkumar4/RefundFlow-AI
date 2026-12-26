@@ -244,6 +244,7 @@ def test_browser_customer_evidence_reviewer_ops_and_rbac_flow(page: Page, tmp_pa
             extra_env={
                 "APP_ENV": "development",
                 "AUTH_MODE": "dev",
+                "LLM_PROVIDER": "mock",
                 "RATE_LIMIT_ENABLED": "true",
                 "RATE_LIMIT_BACKEND": "postgres",
                 "RATE_LIMIT_REQUESTS_PER_MINUTE": "200",
@@ -438,6 +439,7 @@ def test_browser_finance_reconciliation_assign_note_escalate_resolve(page: Page,
             extra_env={
                 "APP_ENV": "development",
                 "AUTH_MODE": "dev",
+                "LLM_PROVIDER": "mock",
                 "RATE_LIMIT_ENABLED": "true",
                 "RATE_LIMIT_BACKEND": "postgres",
                 "RATE_LIMIT_REQUESTS_PER_MINUTE": "200",

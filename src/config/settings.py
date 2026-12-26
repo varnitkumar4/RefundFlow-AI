@@ -511,19 +511,47 @@ def validate_production_deployment_settings(target: Settings) -> None:
         raise ValueError(
             "WORKFLOW_CHECKPOINTER_BACKEND must be 'postgres' when APP_ENV='production'"
         )
-    if target.RATE_LIMIT_ENABLED and (target.RATE_LIMIT_BACKEND or "").strip().lower() != "postgres":
+    if not target.RATE_LIMIT_ENABLED:
+        raise ValueError("RATE_LIMIT_ENABLED must be true when APP_ENV='production'")
+    if (target.RATE_LIMIT_BACKEND or "").strip().lower() != "postgres":
         raise ValueError(
             "RATE_LIMIT_BACKEND must be 'postgres' when rate limiting is enabled in production"
         )
-    if not (target.POSTGRES_PASSWORD or "").strip():
-        raise ValueError("POSTGRES_PASSWORD must be supplied in production")
+    if int(target.RATE_LIMIT_REQUESTS_PER_MINUTE) <= 0:
+        raise ValueError(
+            "RATE_LIMIT_REQUESTS_PER_MINUTE must be > 0 when APP_ENV='production'"
+        )
+    if is_placeholder_secret(target.POSTGRES_PASSWORD):
+        raise ValueError(
+            "POSTGRES_PASSWORD must be configured with a non-placeholder credential in production"
+        )
+    if not target.REQUIRE_HTTPS_PROXY:
+        raise ValueError("REQUIRE_HTTPS_PROXY must be true when APP_ENV='production'")
     trusted = [h.strip() for h in (target.TRUSTED_HOSTS or "").split(",") if h.strip()]
     if not trusted or "*" in trusted:
         raise ValueError("TRUSTED_HOSTS must list explicit hostnames (not wildcard '*') in production")
     if target.EXPOSE_API_DOCS is True:
         raise ValueError("EXPOSE_API_DOCS must not be true when APP_ENV='production'")
-    if not (target.VIRA_WEBHOOK_SECRET or "").strip() and not (target.VIRA_WEBHOOK_SECRETS or "").strip():
-        raise ValueError("Webhook HMAC secret (VIRA_WEBHOOK_SECRET or VIRA_WEBHOOK_SECRETS) must be configured in production")
+    if not target.WEBHOOK_REQUIRE_TIMESTAMP:
+        raise ValueError("WEBHOOK_REQUIRE_TIMESTAMP must be true when APP_ENV='production'")
+
+    webhook_candidates: list[str] = []
+    if target.VIRA_WEBHOOK_SECRET is not None and target.VIRA_WEBHOOK_SECRET.strip():
+        webhook_candidates.append(target.VIRA_WEBHOOK_SECRET.strip())
+    if target.VIRA_WEBHOOK_SECRETS is not None and target.VIRA_WEBHOOK_SECRETS.strip():
+        webhook_candidates.extend(
+            item.strip()
+            for item in target.VIRA_WEBHOOK_SECRETS.split(",")
+            if item.strip()
+        )
+    if not webhook_candidates:
+        raise ValueError(
+            "Webhook HMAC secret (VIRA_WEBHOOK_SECRET or VIRA_WEBHOOK_SECRETS) must be configured in production"
+        )
+    if any(is_placeholder_secret(secret) for secret in webhook_candidates):
+        raise ValueError(
+            "Webhook HMAC secret must not use a placeholder credential in production"
+        )
 
     if (target.VIRA_MOCK_GATEWAY_MODE or "").strip():
         raise ValueError("VIRA_MOCK_GATEWAY_MODE must not be set when APP_ENV='production'")

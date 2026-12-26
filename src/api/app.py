@@ -19,7 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from src.agents.llm import AgentLLM, create_llm_client
+from src.agents.llm import AgentLLM, GroqLLMClient, create_llm_client
 from src.api.auth import (
     AuthenticatedCaller,
     DevTokenAuthenticator,
@@ -57,6 +57,7 @@ from src.config.settings import (
     validate_oidc_issuer_and_audience,
     validate_oidc_jwks_url,
     validate_oidc_timeouts_and_skew,
+    validate_production_deployment_settings,
 )
 from src.database.connection import SessionLocal, get_sqlalchemy_pool_stats
 from src.database.crud.approval import ReviewerAuthorizer
@@ -424,6 +425,15 @@ def _ensure_policy_collection_indexed(
             lock_conn.close()
 
 
+def _get_effective_secret_or_setting(name: str) -> str:
+    """Read raw env override first (preserving intentional blanks) before falling back to Settings."""
+    env_val = os.getenv(name)
+    if env_val is not None:
+        return env_val.strip()
+    setting_val = getattr(settings, name, None)
+    return str(setting_val).strip() if setting_val is not None else ""
+
+
 def _parse_csv_setting(name: str, explicit: Sequence[str] | None = None) -> list[str]:
     if explicit is not None:
         return [str(item).strip() for item in explicit if str(item).strip()]
@@ -636,15 +646,20 @@ def create_app(
         else not (resolved_app_env == "production" or resolved_auth_mode == "oidc")
     )
 
+    env_cp_backend = os.getenv("WORKFLOW_CHECKPOINTER_BACKEND")
     resolved_backend = (
         checkpointer_backend
         if checkpointer_backend is not None
         else (
             "memory"
             if (workflow is not None or checkpointer is not None)
-            else settings.WORKFLOW_CHECKPOINTER_BACKEND.strip().lower()
+            else (
+                env_cp_backend
+                if env_cp_backend is not None
+                else settings.WORKFLOW_CHECKPOINTER_BACKEND
+            )
         )
-    )
+    ).strip().lower()
     if resolved_backend not in {"postgres", "memory"}:
         raise ValueError(
             f"Unsupported WORKFLOW_CHECKPOINTER_BACKEND '{resolved_backend}'; use 'postgres' or 'memory'"
@@ -665,9 +680,17 @@ def create_app(
     resolved_webhook_secret = (
         webhook_secret
         if webhook_secret is not None
-        else (_get_env_or_setting("VIRA_WEBHOOK_SECRET") or None)
+        else (_get_effective_secret_or_setting("VIRA_WEBHOOK_SECRET") or None)
     )
-    resolved_webhook_secrets = _parse_csv_setting("VIRA_WEBHOOK_SECRETS", webhook_secrets)
+    resolved_webhook_secrets = (
+        [str(item).strip() for item in webhook_secrets if str(item).strip()]
+        if webhook_secrets is not None
+        else [
+            item.strip()
+            for item in _get_effective_secret_or_setting("VIRA_WEBHOOK_SECRETS").split(",")
+            if item.strip()
+        ]
+    )
     resolved_webhook_window = int(
         webhook_replay_window_seconds
         if webhook_replay_window_seconds is not None
@@ -691,14 +714,22 @@ def create_app(
     resolved_rl_enabled = bool(
         explicit_rl_enabled if explicit_rl_enabled is not None else settings.RATE_LIMIT_ENABLED
     )
-    resolved_rl_limit = int(
+    env_rl_limit = os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE")
+    raw_rl_limit = (
         rate_limit_requests_per_minute
         if rate_limit_requests_per_minute is not None
         else (
-            _get_env_or_setting("RATE_LIMIT_REQUESTS_PER_MINUTE")
-            or settings.RATE_LIMIT_REQUESTS_PER_MINUTE
+            env_rl_limit.strip()
+            if env_rl_limit is not None
+            else settings.RATE_LIMIT_REQUESTS_PER_MINUTE
         )
     )
+    try:
+        resolved_rl_limit = int(raw_rl_limit)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("RATE_LIMIT_REQUESTS_PER_MINUTE must be a positive integer") from exc
+    if resolved_rl_limit <= 0:
+        raise ValueError("RATE_LIMIT_REQUESTS_PER_MINUTE must be > 0")
     resolved_rl_backend = (
         rate_limit_backend
         or _get_env_or_setting("RATE_LIMIT_BACKEND")
@@ -761,6 +792,65 @@ def create_app(
         explicit_llm_client=llm_client,
         validate_credentials=(workflow is None),
     )
+
+    explicit_debug = _parse_bool_env_or_setting("DEBUG")
+    resolved_debug = bool(explicit_debug if explicit_debug is not None else settings.DEBUG)
+
+    if resolved_app_env == "production" and workflow is None:
+        explicit_ls_tracing = _parse_bool_env_or_setting("LANGSMITH_TRACING")
+        resolved_ls_tracing = bool(
+            explicit_ls_tracing if explicit_ls_tracing is not None else settings.LANGSMITH_TRACING
+        )
+        prod_updates: dict[str, Any] = {
+            "APP_ENV": "production",
+            "DEBUG": resolved_debug,
+            "AUTH_MODE": resolved_auth_mode,
+            "WORKFLOW_CHECKPOINTER_BACKEND": resolved_backend,
+            "RATE_LIMIT_ENABLED": resolved_rl_enabled,
+            "RATE_LIMIT_BACKEND": resolved_rl_backend,
+            "RATE_LIMIT_REQUESTS_PER_MINUTE": resolved_rl_limit,
+            "POSTGRES_PASSWORD": _get_effective_secret_or_setting("POSTGRES_PASSWORD"),
+            "TRUSTED_HOSTS": ",".join(resolved_trusted_hosts),
+            "CORS_ALLOWED_ORIGINS": ",".join(resolved_cors_origins),
+            "EXPOSE_API_DOCS": explicit_docs,
+            "VIRA_WEBHOOK_SECRET": resolved_webhook_secret,
+            "VIRA_WEBHOOK_SECRETS": ",".join(resolved_webhook_secrets),
+            "WEBHOOK_REQUIRE_TIMESTAMP": resolved_webhook_require_ts,
+            "REQUIRE_HTTPS_PROXY": resolved_require_https_proxy,
+            "VIRA_MOCK_GATEWAY_MODE": _get_effective_secret_or_setting("VIRA_MOCK_GATEWAY_MODE") or None,
+            "VIRA_MOCK_EMAIL_MODE": _get_effective_secret_or_setting("VIRA_MOCK_EMAIL_MODE") or None,
+            "LANGSMITH_TRACING": resolved_ls_tracing,
+            "LANGSMITH_API_KEY": _get_effective_secret_or_setting("LANGSMITH_API_KEY"),
+            "LLM_PROVIDER": (
+                resolved_llm_client.provider_name
+                if resolved_llm_client is not None
+                else (_get_env_or_setting("LLM_PROVIDER") or settings.LLM_PROVIDER)
+            ),
+        }
+        if isinstance(resolved_gateway, HTTPPaymentGateway):
+            prod_updates.update(
+                {
+                    "PAYMENT_GATEWAY_PROVIDER": "http",
+                    "PAYMENT_GATEWAY_BASE_URL": resolved_gateway.config.base_url,
+                    "PAYMENT_GATEWAY_API_KEY": resolved_gateway.config.api_key,
+                }
+            )
+        if isinstance(resolved_email_provider, HTTPEmailNotificationProvider):
+            prod_updates.update(
+                {
+                    "EMAIL_PROVIDER": "http",
+                    "EMAIL_PROVIDER_BASE_URL": resolved_email_provider.config.base_url,
+                    "EMAIL_PROVIDER_API_KEY": resolved_email_provider.config.api_key,
+                    "EMAIL_FROM_ADDRESS": resolved_email_provider.config.from_address,
+                }
+            )
+        if isinstance(resolved_llm_client, GroqLLMClient):
+            prod_updates["GROQ_API_KEY"] = (
+                resolved_llm_client._explicit_api_key
+                if resolved_llm_client._explicit_api_key is not None
+                else _get_effective_secret_or_setting("GROQ_API_KEY")
+            )
+        validate_production_deployment_settings(settings.model_copy(update=prod_updates))
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:

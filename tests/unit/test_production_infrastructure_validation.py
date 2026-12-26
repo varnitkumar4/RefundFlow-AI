@@ -271,6 +271,8 @@ def test_nginx_and_compose_prod_hardening_manifests_present_and_sane():
 
     assert "return 301 https://" in nginx_prod
     assert "TLSv1.2 TLSv1.3" in nginx_prod
+    assert "Strict-Transport-Security" in nginx_prod
+    assert "Referrer-Policy" in nginx_prod
     assert "client_max_body_size 8m" in nginx_prod
     assert "X-Forwarded-Proto $scheme" in nginx_prod
     assert "5432" not in nginx_prod
@@ -282,5 +284,100 @@ def test_nginx_and_compose_prod_hardening_manifests_present_and_sane():
     assert "no-new-privileges:true" in compose_prod
     assert "ports: !reset []" in compose_prod
     assert "REQUIRE_HTTPS_PROXY: \"true\"" in compose_prod
+    assert "RATE_LIMIT_ENABLED: \"true\"" in compose_prod
+    assert "RATE_LIMIT_BACKEND: postgres" in compose_prod
+    assert "WEBHOOK_REQUIRE_TIMESTAMP: \"true\"" in compose_prod
+    assert "./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" in compose_prod
+    assert "nginx.local.conf" not in compose_prod
     assert "POSTGRES_PASSWORD=" not in compose_prod
     assert callable(preflight_production.main)
+
+
+def test_create_app_enforces_full_production_startup_validation_and_hides_secrets(
+    monkeypatch, caplog
+):
+    """Ensure FastAPI create_app() enforces all production startup guards without leaking secrets."""
+    pg_secret = "pg_prod_super_secret_987"
+    wh_secret = "whsec_prod_super_secret_987"
+    gw_secret = "gw_prod_super_secret_987"
+    mail_secret = "mail_prod_super_secret_987"
+    ls_secret = "ls_prod_super_secret_987"
+
+    valid_env = {
+        "APP_ENV": "production",
+        "DEBUG": "false",
+        "AUTH_MODE": "oidc",
+        "OIDC_ISSUER": "https://idp.example.com/",
+        "OIDC_AUDIENCE": "vira-api",
+        "OIDC_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
+        "OIDC_ROLE_MAP_JSON": '{"cust":"customer"}',
+        "TRUSTED_HOSTS": "api.example.com",
+        "WORKFLOW_CHECKPOINTER_BACKEND": "postgres",
+        "RATE_LIMIT_ENABLED": "true",
+        "RATE_LIMIT_BACKEND": "postgres",
+        "RATE_LIMIT_REQUESTS_PER_MINUTE": "60",
+        "POSTGRES_PASSWORD": pg_secret,
+        "REQUIRE_HTTPS_PROXY": "true",
+        "WEBHOOK_REQUIRE_TIMESTAMP": "true",
+        "VIRA_WEBHOOK_SECRET": wh_secret,
+        "VIRA_WEBHOOK_SECRETS": "",
+        "PAYMENT_GATEWAY_PROVIDER": "http",
+        "PAYMENT_GATEWAY_BASE_URL": "https://payments.example.com/v1",
+        "PAYMENT_GATEWAY_API_KEY": gw_secret,
+        "EMAIL_PROVIDER": "http",
+        "EMAIL_PROVIDER_BASE_URL": "https://mail.example.com/v1",
+        "EMAIL_PROVIDER_API_KEY": mail_secret,
+        "EMAIL_FROM_ADDRESS": "refunds@example.com",
+        "LLM_PROVIDER": "mock",
+        "LANGSMITH_TRACING": "false",
+        "LANGSMITH_API_KEY": "",
+    }
+    for k, v in valid_env.items():
+        monkeypatch.setenv(k, v)
+
+    common_kwargs = {
+        "auto_index_policies": False,
+        "embedding_provider": MockEmbeddingProvider(dimension=settings.RAG_EMBEDDING_DIMENSION),
+    }
+
+    with caplog.at_level("INFO"):
+        prod_app = create_app(**common_kwargs)
+        assert prod_app is not None
+        assert prod_app.docs_url is None
+        assert prod_app.openapi_url is None
+
+    for secret in (pg_secret, wh_secret, gw_secret, mail_secret, ls_secret):
+        assert secret not in caplog.text
+
+    failures = [
+        ({"DEBUG": "true"}, "DEBUG"),
+        ({"WORKFLOW_CHECKPOINTER_BACKEND": "memory"}, "WORKFLOW_CHECKPOINTER_BACKEND"),
+        ({"RATE_LIMIT_ENABLED": "false"}, "RATE_LIMIT_ENABLED"),
+        ({"RATE_LIMIT_BACKEND": "memory"}, "RATE_LIMIT_BACKEND"),
+        ({"RATE_LIMIT_REQUESTS_PER_MINUTE": "0"}, "RATE_LIMIT_REQUESTS_PER_MINUTE"),
+        ({"RATE_LIMIT_REQUESTS_PER_MINUTE": "-1"}, "RATE_LIMIT_REQUESTS_PER_MINUTE"),
+        ({"POSTGRES_PASSWORD": ""}, "POSTGRES_PASSWORD"),
+        ({"POSTGRES_PASSWORD": "placeholder"}, "POSTGRES_PASSWORD"),
+        ({"REQUIRE_HTTPS_PROXY": "false"}, "REQUIRE_HTTPS_PROXY"),
+        ({"WEBHOOK_REQUIRE_TIMESTAMP": "false"}, "WEBHOOK_REQUIRE_TIMESTAMP"),
+        ({"VIRA_WEBHOOK_SECRET": ""}, "Webhook"),
+        ({"VIRA_WEBHOOK_SECRET": "placeholder"}, "Webhook"),
+        ({"LANGSMITH_TRACING": "true", "LANGSMITH_API_KEY": ""}, "LANGSMITH_API_KEY"),
+        ({"LANGSMITH_TRACING": "true", "LANGSMITH_API_KEY": "placeholder"}, "LANGSMITH_API_KEY"),
+    ]
+    for overrides, expected_msg in failures:
+        for k, v in valid_env.items():
+            monkeypatch.setenv(k, v)
+        for k, v in overrides.items():
+            monkeypatch.setenv(k, v)
+        with pytest.raises(ValueError, match=expected_msg) as exc_info:
+            create_app(**common_kwargs)
+        err_text = str(exc_info.value)
+        for secret in (pg_secret, wh_secret, gw_secret, mail_secret, ls_secret):
+            assert secret not in err_text
+
+    # Explicit checkpointer_backend='memory' kwarg in production also fails closed
+    for k, v in valid_env.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(ValueError, match="WORKFLOW_CHECKPOINTER_BACKEND"):
+        create_app(checkpointer_backend="memory", **common_kwargs)

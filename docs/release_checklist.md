@@ -10,14 +10,15 @@ Supply every production credential via mounted secret files (`*_FILE` / `VIRA_SE
 
 | Component | Required Environment Keys | Notes / Gate |
 | :--- | :--- | :--- |
-| **PostgreSQL 16** | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` | Non-empty password; internal network only in prod |
+| **PostgreSQL 16** | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` | Non-empty, non-placeholder password; internal network only in prod |
 | **OIDC Identity Provider** | `AUTH_MODE=oidc`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, `OIDC_ALGORITHMS`, `OIDC_ROLE_MAP_JSON` | HTTPS JWKS & issuer only; asymmetric algorithms (`RS256,ES256`) |
-| **Role Allowlists & Webhooks** | `VIRA_AUTHORIZED_REVIEWERS`, `VIRA_AUTHORIZED_FINANCE_REVIEWERS`, `VIRA_AUTHORIZED_OPS_USERS`, `VIRA_WEBHOOK_SECRET` (or `VIRA_WEBHOOK_SECRETS`), `WEBHOOK_REQUIRE_TIMESTAMP=true` | Fail-closed when empty |
+| **Rate Limiting & Checkpointer** | `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_BACKEND=postgres`, `RATE_LIMIT_REQUESTS_PER_MINUTE > 0`, `WORKFLOW_CHECKPOINTER_BACKEND=postgres` | Enforced at `create_app()` startup and preflight |
+| **Role Allowlists & Webhooks** | `VIRA_AUTHORIZED_REVIEWERS`, `VIRA_AUTHORIZED_FINANCE_REVIEWERS`, `VIRA_AUTHORIZED_OPS_USERS`, `VIRA_WEBHOOK_SECRET` (or `VIRA_WEBHOOK_SECRETS`), `WEBHOOK_REQUIRE_TIMESTAMP=true` | Non-placeholder webhook secrets required at startup |
 | **Payment Gateway (HTTP)** | `PAYMENT_GATEWAY_PROVIDER=http`, `PAYMENT_GATEWAY_BASE_URL`, `PAYMENT_GATEWAY_API_KEY` | HTTPS URL; `VIRA_MOCK_GATEWAY_MODE` unset |
 | **Email Provider (HTTP)** | `EMAIL_PROVIDER=http`, `EMAIL_PROVIDER_BASE_URL`, `EMAIL_PROVIDER_API_KEY`, `EMAIL_FROM_ADDRESS` | HTTPS URL + valid sender; `VIRA_MOCK_EMAIL_MODE` unset |
 | **LLM & Embeddings** | `LLM_PROVIDER` (`groq` or `mock`), `GROQ_API_KEY`, `RAG_EMBEDDING_PROVIDER` (`huggingface` or `mock`), local HF weights if enabled | Valid key required when `LLM_PROVIDER=groq` |
 | **Metrics & Optional Tracing** | `VIRA_METRICS_TOKEN`, `LANGSMITH_TRACING`, `LANGSMITH_API_KEY` | `LANGSMITH_API_KEY` required if `LANGSMITH_TRACING=true` |
-| **TLS & Reverse Proxy** | Valid TLS certificate + private key mounted for Nginx, `TRUSTED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `TRUSTED_PROXY_IPS`, `REQUIRE_HTTPS_PROXY=true` | No `*` wildcards |
+| **TLS & Reverse Proxy** | Valid TLS certificate + private key mounted for Nginx, `TRUSTED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `TRUSTED_PROXY_IPS`, `REQUIRE_HTTPS_PROXY=true` | No `*` wildcards; `docker-compose.prod.yml` mounts `deploy/nginx/nginx.conf` |
 
 ---
 

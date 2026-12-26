@@ -22,15 +22,16 @@
 
 Inject all credentials via a runtime secret manager or container environment variables — never commit `.env` or bake secrets into container images:
 
-- **Database:** `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` (non-empty), `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`
+- **Database:** `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` (non-empty, non-placeholder), `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`
 - **Authentication & Authorization:** `APP_ENV=production`, `AUTH_MODE=oidc`, `OIDC_ISSUER` (`https://...`), `OIDC_AUDIENCE`, `OIDC_JWKS_URL` (`https://...`), `OIDC_ALGORITHMS=RS256,ES256`, `OIDC_ROLE_MAP_JSON`, `VIRA_AUTHORIZED_REVIEWERS`, `VIRA_AUTHORIZED_FINANCE_REVIEWERS`, `VIRA_AUTHORIZED_OPS_USERS`
+- **Rate Limiting (Mandatory in Production):** `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_BACKEND=postgres`, `RATE_LIMIT_REQUESTS_PER_MINUTE > 0`
 - **External Providers (Mandatory Non-Mock in Production):** `PAYMENT_GATEWAY_PROVIDER=http`, `PAYMENT_GATEWAY_BASE_URL` (`https://...`), `PAYMENT_GATEWAY_API_KEY`, `EMAIL_PROVIDER=http`, `EMAIL_PROVIDER_BASE_URL` (`https://...`), `EMAIL_PROVIDER_API_KEY`, `EMAIL_FROM_ADDRESS`, plus `LLM_PROVIDER=groq` + `GROQ_API_KEY` when enabling live LLM calls
 - **Reverse Proxy & Request Guards:** `TRUSTED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `TRUSTED_PROXY_IPS`, `REQUIRE_HTTPS_PROXY=true`, `MAX_REQUEST_BODY_BYTES=8388608`
-- **Webhook & Scraping:** `VIRA_WEBHOOK_SECRET` / `VIRA_WEBHOOK_SECRETS`, `WEBHOOK_REQUIRE_TIMESTAMP=true`, `VIRA_METRICS_TOKEN`
+- **Webhook & Scraping:** `VIRA_WEBHOOK_SECRET` / `VIRA_WEBHOOK_SECRETS` (non-placeholder), `WEBHOOK_REQUIRE_TIMESTAMP=true`, `VIRA_METRICS_TOKEN`
 - **Mounted Secrets Integration:** Set `<SETTING>_FILE=/run/secrets/<name>` (e.g., `POSTGRES_PASSWORD_FILE`, `PAYMENT_GATEWAY_API_KEY_FILE`) or mount secret files inside `VIRA_SECRETS_DIR` / `/run/secrets/`. Mounted secret files override `.env` placeholders without embedding secrets into images or Compose files.
 - **Workflow & RAG:** `WORKFLOW_CHECKPOINTER_BACKEND=postgres`, `WORKFLOW_CHECKPOINTER_AUTO_SETUP=true`, `CHROMA_PERSIST_DIRECTORY=/app/chroma_db`, `RAG_EMBEDDING_PROVIDER` (`huggingface` or `mock`)
 
-Run preflight verification before launching API workers:
+`create_app()` enforces the full `validate_production_deployment_settings()` checklist automatically during production FastAPI startup (`APP_ENV=production`), in addition to the standalone preflight CLI:
 
 ```powershell
 .\vira_env\Scripts\python.exe scripts\preflight_production.py --check-chroma
@@ -40,7 +41,7 @@ Run preflight verification before launching API workers:
 
 ## 2B. HTTPS Reverse Proxy & Production Container Architecture
 
-Production containers run behind an edge TLS proxy (`deploy/nginx/nginx.conf`, or `deploy/nginx/nginx.local.conf` for local self-signed TLS verification) using the hardened overlay `docker-compose.prod.yml`:
+Production containers run behind the hardened edge TLS proxy ([deploy/nginx/nginx.conf](deploy/nginx/nginx.conf)) using [docker-compose.prod.yml](docker-compose.prod.yml) (which always mounts `./deploy/nginx/nginx.conf`, never `nginx.local.conf`):
 
 - **Ingress (`nginx`):** Terminates TLSv1.2/TLSv1.3 on `:443`, redirects `:80` to HTTPS `301`, enforces `client_max_body_size 8m`, bounded timeouts (`10s` connect / `60s` read), HSTS, and routes `/api`, `/health*`, and `/metrics` to `api:8000` and `/` + WebSockets to `ui:8501`.
 - **Network Isolation:** PostgreSQL runs strictly on internal bridge network `vira_internal` with zero host-exposed `5432` port (`ports: !reset []`); `api` and `ui` expose ports only inside `vira_edge`/`vira_internal` rather than directly on host interfaces.

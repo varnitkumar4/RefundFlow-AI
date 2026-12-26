@@ -61,6 +61,7 @@ services:
       WORKFLOW_CHECKPOINTER_BACKEND: postgres
       RATE_LIMIT_ENABLED: "true"
       RATE_LIMIT_BACKEND: postgres
+      RATE_LIMIT_REQUESTS_PER_MINUTE: "${RATE_LIMIT_REQUESTS_PER_MINUTE:-60}"
       EXPOSE_API_DOCS: "false"
       LOG_FORMAT: json
       REQUIRE_HTTPS_PROXY: "true"
@@ -111,7 +112,7 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
-      - ./deploy/nginx/nginx.local.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ${VIRA_TLS_CERT_DIR:-./deploy/nginx/certs}:/etc/nginx/certs:ro
     depends_on:
       api:
