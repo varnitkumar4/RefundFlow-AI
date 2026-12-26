@@ -77,8 +77,18 @@ services:
         sync: false
       - key: OIDC_JWKS_URL
         sync: false
+      - key: OIDC_JIT_CUSTOMER_ONBOARDING
+        value: "true"
       - key: OIDC_ROLE_CLAIM
-        value: roles
+        value: https://refundflow-ai/roles
+      - key: OIDC_REVIEWER_ID_CLAIM
+        value: https://refundflow-ai/reviewer_id,reviewer_id
+      - key: OIDC_EMAIL_CLAIM
+        value: https://refundflow-ai/email,email
+      - key: OIDC_EMAIL_VERIFIED_CLAIM
+        value: https://refundflow-ai/email_verified,email_verified
+      - key: OIDC_NAME_CLAIM
+        value: https://refundflow-ai/name,name
       - key: OIDC_ROLE_MAP_JSON
         sync: false
       - key: VIRA_AUTHORIZED_REVIEWERS
