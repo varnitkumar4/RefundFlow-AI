@@ -16,10 +16,14 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from src.config.validation import (
+    DEV_OR_TEST_ENVS,
+    LOCALHOST_JWKS_HOSTS,
+    is_dev_or_test_env,
+    validate_external_https_url,
+)
 from src.utils.currency import normalize_and_validate_currency
 
-DEV_OR_TEST_ENVS: frozenset[str] = frozenset({"dev", "development", "test", "testing", "local"})
-LOCALHOST_JWKS_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 ALLOWED_OIDC_ALGORITHMS: frozenset[str] = frozenset(
     {
         "RS256",
@@ -71,38 +75,6 @@ def is_placeholder_secret(value: str | None) -> bool:
     if lowered.startswith(("your_", "your-", "placeholder-", "<replace", "replace_with")):
         return True
     return False
-
-
-def validate_external_https_url(
-    raw_url: str | None,
-    *,
-    name: str,
-    allow_localhost_http: bool = False,
-) -> str:
-    """Validate an external adapter endpoint URL (HTTPS required in production)."""
-    clean = (raw_url or "").strip()
-    if not clean:
-        raise ValueError(f"{name} must not be empty")
-    parsed = urlparse(clean)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise ValueError(f"{name} must be a valid URL with a host")
-    if parsed.username or parsed.password:
-        raise ValueError(f"{name} must not contain embedded credentials")
-    if scheme == "https":
-        return clean.rstrip("/")
-    if scheme == "http":
-        if allow_localhost_http and host in LOCALHOST_JWKS_HOSTS:
-            return clean.rstrip("/")
-        if not allow_localhost_http:
-            raise ValueError(
-                f"{name} must use https:// in production mode (plain HTTP URLs are rejected)."
-            )
-        raise ValueError(
-            f"{name} must use https:// (plain HTTP is allowed only for localhost/127.0.0.1/::1 in development/test mode)."
-        )
-    raise ValueError(f"{name} must use https://")
 
 
 def parse_trusted_proxy_networks(
@@ -166,10 +138,6 @@ class MountedSecretSettingsSource(PydanticBaseSettingsSource):
                 val = self.prepare_field_value(field_name, field, val, value_is_complex)
                 values[key] = val
         return values
-
-
-def is_dev_or_test_env(app_env: str | None) -> bool:
-    return (app_env or "development").strip().lower() in DEV_OR_TEST_ENVS
 
 
 def validate_oidc_jwks_url(

@@ -1,8 +1,13 @@
 from decimal import Decimal
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 from fastapi.testclient import TestClient
 import httpx
+from pydantic import ValidationError
 import pytest
 
 from src.api.app import create_app
@@ -208,3 +213,64 @@ def test_auth_me_endpoint_role_navigation_and_logout():
         )
         with pytest.raises(ValueError, match="no permitted dashboard"):
             login_with_token(api_client=unmapped_client, token="t-guest", session_state=state)
+
+
+def test_ui_imports_succeed_without_backend_env_vars_or_settings_init(tmp_path):
+    repo_root = Path(__file__).resolve().parents[2]
+    clean_env = {
+        key: val
+        for key, val in os.environ.items()
+        if not key.startswith("POSTGRES_") and key != "GROQ_API_KEY"
+    }
+    clean_env.update(
+        {
+            "PYTHONPATH": str(repo_root),
+            "APP_ENV": "staging",
+            "VIRA_UI_AUTH_MODE": "oidc",
+            "VIRA_API_BASE_URL": "https://api.example.onrender.com",
+            "VIRA_OIDC_CLIENT_ID": "ui-client-id",
+            "VIRA_OIDC_ISSUER": "https://tenant.auth0.com",
+            "VIRA_OIDC_REDIRECT_URI": "https://ui.example.onrender.com",
+        }
+    )
+
+    script = (
+        "import sys; "
+        "import app, src.ui.app, src.ui.oidc, src.ui.auth, src.ui.config; "
+        "assert 'src.config.settings' not in sys.modules; "
+        "assert src.ui.oidc.allow_localhost_http_for_ui_env() is False; "
+        "assert src.ui.oidc.validate_external_https_url('https://tenant.auth0.com/', name='issuer') == 'https://tenant.auth0.com'; "
+        "cfg = src.ui.config.UIConfig.from_env(); "
+        "assert cfg.is_oidc_enabled is True; "
+        "print('UI_IMPORT_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"UI import failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    assert "UI_IMPORT_OK" in proc.stdout
+
+
+def test_backend_settings_still_requires_postgres_and_groq_credentials(monkeypatch):
+    from src.config import settings as settings_mod
+    from src.config import validation as validation_mod
+
+    for var in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "GROQ_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    with pytest.raises(ValidationError) as exc_info:
+        settings_mod.Settings(_env_file=None)
+    missing_fields = {err["loc"][0] for err in exc_info.value.errors()}
+    assert {"POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "GROQ_API_KEY"}.issubset(
+        missing_fields
+    )
+
+    # Re-exports in src.config.settings stay backward compatible with src.config.validation
+    assert settings_mod.is_dev_or_test_env is validation_mod.is_dev_or_test_env
+    assert settings_mod.validate_external_https_url is validation_mod.validate_external_https_url

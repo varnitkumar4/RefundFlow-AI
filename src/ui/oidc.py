@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 
-from src.config.settings import is_dev_or_test_env, validate_external_https_url
+from src.config.validation import is_dev_or_test_env, validate_external_https_url
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
