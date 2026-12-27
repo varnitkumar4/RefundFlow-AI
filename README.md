@@ -1,34 +1,59 @@
-# VIRA AI – Intelligent Refund Management System
+# VIRA AI — Intelligent Refund Management System
 
-**AI-Powered · Multi-Agent Architecture · RAG · LangGraph · Human-in-the-Loop**
+**Multi-agent AI · RAG · LangGraph · Human-in-the-Loop · FastAPI · Streamlit**
 
-VIRA AI (Varnit Intelligent Refund Agent) is an AI-powered refund management and orchestration system. It analyzes refund requests, retrieves relevant policies, detects potential fraud and duplicate claims, evaluates submitted evidence, and helps authorized human reviewers make informed decisions.
+VIRA AI (Varnit Intelligent Refund Agent) is an AI-assisted refund management platform. It orchestrates specialized agents to analyze refund requests, retrieve relevant policy information, identify potential fraud and duplicate claims, and assess submitted evidence. Deterministic business rules and authorized human reviewers remain responsible for decisions and payment authorization.
 
-Built with **Python, LangGraph, LangChain, FastAPI, Streamlit, PostgreSQL, and ChromaDB**, VIRA AI combines specialized AI agents with deterministic business rules and mandatory human authorization.
+> **Safety principle:** AI analyzes and recommends. It does not approve refunds or authorize payment execution. Every payment execution must pass backend authorization checks for an authorized human approval.
 
-> **Core principle:** AI analyzes and recommends. Authorized humans approve. Payment execution happens only after verified human approval.
+## Contents
 
----
+- [What VIRA AI does](#what-vira-ai-does)
+- [Key capabilities](#key-capabilities)
+- [Architecture](#architecture)
+- [The five agents](#the-five-agents)
+- [Refund workflow](#refund-workflow)
+- [Application screenshots](#application-screenshots)
+- [Technology stack](#technology-stack)
+- [Financial safety](#financial-safety-and-reliability)
+- [Live demo and deployment](#live-demo-and-deployment)
+- [Run locally](#run-locally)
+- [Authentication](#authentication)
+- [Tests](#tests)
+- [Repository structure](#repository-structure)
+- [Limitations and production readiness](#limitations-and-production-readiness)
+- [Documentation](#documentation)
 
-## Project Highlights
+## What VIRA AI does
 
-- Five parallel AI agents for policy analysis, fraud detection, sentiment analysis, duplicate detection, and evidence verification.
-- Policy RAG for retrieving relevant refund policies and grounding analysis.
-- Mandatory Human-in-the-Loop (HITL) approval before every payment execution.
-- Evidence collection with workflow pause and resume.
-- Idempotent request handling and duplicate-refund protection.
-- Maximum of three total payment attempts.
-- Manual reconciliation for unknown payment outcomes and exhausted attempts.
-- PostgreSQL-backed durable LangGraph workflow checkpoints.
-- Role-separated dashboards for customers, human reviewers, finance reviewers, and operations.
-- Audit logging, operational metrics, health checks, and alert handling.
+Refund processing often involves policy checks, payment verification, evidence review, fraud signals, duplicate detection, and human authorization. VIRA AI brings these steps into a traceable workflow:
+
+- accepts authenticated refund requests;
+- validates customer, order, payment, and refund details;
+- runs five focused analysis agents through LangGraph;
+- applies deterministic eligibility and routing rules;
+- pauses for human review or additional customer evidence when required;
+- records workflow activity and supports finance reconciliation.
+
+The system is designed around human-supervised decisions rather than autonomous refund approval.
+
+## Key capabilities
+
+- **Multi-agent analysis:** five specialized agents for policy, fraud, sentiment, duplicate claims, and evidence.
+- **Policy RAG:** retrieves relevant policy context to support analysis.
+- **Human-in-the-Loop:** routes decisions to authorized human reviewers.
+- **Evidence workflow:** supports requesting, collecting, and reviewing additional evidence.
+- **Duplicate protection:** idempotency and duplicate-refund controls.
+- **Payment safeguards:** maximum of three total payment attempts and manual reconciliation for unknown outcomes.
+- **Role-separated interfaces:** customer, human reviewer, finance reviewer, and operations dashboards.
+- **Operational visibility:** audit logging, metrics, health checks, and alert handling.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[Customer / Webhook] --> B[FastAPI Ingestion]
-    B --> C[Validation & Order / Payment Verification]
+    A[Customer / Verified Webhook] --> B[FastAPI Ingestion]
+    B --> C[Validation and Payment Verification]
     C --> D[Customer Context]
     D --> E[LangGraph Orchestrator]
 
@@ -38,105 +63,114 @@ flowchart TD
     E --> F4[Duplicate Refund Agent]
     E --> F5[Evidence Verification Agent]
 
-    F1 --> G[Aggregate Agent Results]
+    F1 --> G[Aggregate Analysis]
     F2 --> G
     F3 --> G
     F4 --> G
     F5 --> G
 
-    G --> H[Deterministic Eligibility & Routing]
+    G --> H[Deterministic Rules and Routing]
     H --> I[Authorized Human Review]
-    I -->|Approved| J[Payment Execution]
-    I -->|Rejected| K[Audit & Closure]
-    I -->|More Evidence| L[Evidence Collection]
+    I -->|More evidence| L[Customer Evidence Collection]
     L --> E
-
+    I -->|Approved| J[Payment Execution]
+    I -->|Rejected| K[Audit and Closure]
+    J -->|Unknown outcome / attempts exhausted| M[Manual Reconciliation]
     J -->|Success| K
-    J -->|Unknown / Attempts Exhausted| M[Manual Reconciliation]
     M --> K
-    K --> N[Notification & Audit Trail]
+    K --> N[Notification and Audit Trail]
 
     O[(PostgreSQL)] --- E
     P[(ChromaDB)] --- F1
 ```
 
-## The Five AI Agents
+## The five agents
 
 | Agent | Responsibility |
 |---|---|
-| **Policy RAG Agent** | Retrieves relevant refund policies and analyzes policy compliance. |
+| **Policy RAG Agent** | Retrieves relevant refund policy context and analyzes policy compliance. |
 | **Fraud Detection Agent** | Identifies suspicious patterns and potential fraud signals. |
-| **Sentiment Analysis Agent** | Analyzes customer sentiment and communication context. |
-| **Duplicate Refund Agent** | Detects duplicate or repeated refund requests. |
+| **Sentiment Analysis Agent** | Analyzes customer communication and sentiment context. |
+| **Duplicate Refund Agent** | Identifies duplicate or repeated refund requests. |
 | **Evidence Verification Agent** | Analyzes submitted evidence and identifies verification requirements. |
 
-All five agents provide advisory analysis. They cannot independently approve refunds or execute payments.
+Agent outputs are advisory. Agents cannot independently approve a refund, override deterministic safeguards, or execute a payment.
 
-## End-to-End Workflow
+## Refund workflow
 
-1. **Request ingestion:** Accept authenticated refund requests or verified webhook events.
-2. **Validation:** Validate request data, order ownership, payment status, and refund amount.
-3. **Customer context:** Load relevant customer refund history.
-4. **Parallel analysis:** Run the five specialized agents through LangGraph.
-5. **Eligibility evaluation:** Apply deterministic business rules to the analysis results.
-6. **Human review:** Route the request to an authorized human reviewer.
-7. **Payment execution:** Execute only after verified human approval.
-8. **Reconciliation:** Route unknown payment outcomes and exhausted attempts to finance review.
-9. **Audit and notification:** Record workflow events and notify relevant users.
+1. **Ingestion:** receive an authenticated refund request or verified webhook event.
+2. **Validation:** validate request data, order ownership, payment status, and refund amount.
+3. **Customer context:** load relevant customer refund history.
+4. **Parallel analysis:** run the five agents through LangGraph.
+5. **Eligibility and routing:** apply deterministic business rules to the available results.
+6. **Human review:** send the request to an authorized reviewer when required.
+7. **Evidence collection:** request additional evidence when the workflow requires it.
+8. **Payment and reconciliation:** execute only after verified human approval; route unknown outcomes and exhausted attempts to manual reconciliation.
+9. **Audit and notification:** retain traceable workflow events and notify relevant users.
 
-## Application Screenshots
+## Application screenshots
 
-### Customer Portal
+The image paths below are the repository's current screenshot references. Replace these with fresh captures after the planned UI redesign is complete.
+
+### Customer portal
+
 ![VIRA AI Customer Portal](docs/images/customer-portal.png)
 
-### Human Reviewer Dashboard
+### Human reviewer dashboard
+
 ![VIRA AI Human Reviewer Dashboard](docs/images/human-reviewer-dashboard.png)
 
-### Finance & Reconciliation Dashboard
+### Finance and reconciliation dashboard
+
 ![VIRA AI Finance Dashboard](docs/images/finance-reconciliation-dashboard.png)
 
-### Operations Dashboard
+### Operations dashboard
+
 ![VIRA AI Operations Dashboard](docs/images/operations-dashboard.png)
 
-## Technology Stack
+## Technology stack
 
-| Category | Technologies |
+| Layer | Technologies |
 |---|---|
 | Language | Python 3.11 |
-| AI orchestration | LangGraph, LangChain |
-| LLM integration | Groq adapter, deterministic mock |
-| Backend | FastAPI, Uvicorn |
+| Agent orchestration | LangGraph, LangChain |
+| LLM provider | Groq; deterministic mock option |
+| Backend API | FastAPI, Uvicorn |
 | Frontend | Streamlit |
-| Database | PostgreSQL 16, SQLAlchemy |
+| Relational database | PostgreSQL 16, SQLAlchemy |
 | Migrations | Alembic |
-| Vector database | ChromaDB |
-| Embeddings | Hugging Face / Mock Embeddings |
-| Containerization | Docker, Docker Compose |
-| Reverse proxy | Nginx |
-| Testing | Pytest, browser E2E |
+| Vector store | ChromaDB |
+| Embeddings | Hugging Face / mock embeddings |
+| Authentication | Auth0 OIDC, JWT/JWKS validation |
+| Deployment | Render |
+| Managed database | Neon PostgreSQL |
+| Containers | Docker, Docker Compose |
+| Tests | Pytest, browser E2E |
 
-## Financial Safety & Reliability
+## Financial safety and reliability
 
-- Every payment execution requires authorization verified by the backend.
+- Payment execution requires backend verification of an authorized human approval.
 - AI agents and automated actors cannot approve or execute refunds.
 - A maximum of **three total payment attempts** is enforced.
-- Unknown payment outcomes are routed to manual reconciliation and are never automatically retried.
+- Unknown payment outcomes are routed to manual reconciliation and are not automatically retried.
 - Idempotency controls help prevent duplicate refund processing.
 - Financial history and audit records are maintained for traceability.
 - Missing evidence can trigger an evidence-collection workflow rather than automatic rejection.
+- An uncertain or incomplete agent result must not be treated as proof of eligibility.
 
-## Application Dashboards
+## Live demo and deployment
 
-The Streamlit application provides role-separated interfaces:
+The current demo is hosted using:
 
-- **Customer Portal:** Submit refund requests, track status, and upload supporting evidence.
-- **Human Reviewer:** Review policy findings, risk signals, and evidence; then submit an authorized decision.
-- **Finance Reviewer:** Investigate reconciliation cases, inspect payment attempts, and resolve gateway outcomes.
-- **Operations Dashboard:** View aggregate operational health, metrics, and alerts.
+- **Streamlit UI:** [https://refundflow-ui.onrender.com](https://refundflow-ui.onrender.com)
+- **FastAPI service:** [https://refundflow-api.onrender.com](https://refundflow-api.onrender.com)
+- **Database:** Neon PostgreSQL
 
-*Add verified application screenshots or a short demo recording here when available.*
+The hosted environment is a demonstration deployment, not a production financial service. Render Free services may sleep after inactivity, which can make the first request slower. The current deployment also uses a cross-region Render/Neon setup, which can add database network latency.
 
-## Local Development Setup
+Do not submit real customer financial data or expect real-money refunds from this demo. Payment and email integrations are configured for mock/demo behavior in the current milestone.
+
+## Run locally
 
 ### Prerequisites
 
@@ -171,28 +205,25 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Review `.env` and set a local PostgreSQL password and any required development settings. The example file uses mock LLM, payment, email, and embedding providers by default. Never commit `.env`, real credentials, tokens, or secrets.
+Review `.env` and configure the local database and development settings. The example configuration uses mock providers by default where supported.
 
-#### Optional: Configure Groq LLM
-
-By default, the application uses a deterministic mock LLM. To enable real LLM responses through Groq, update the following variables in your local `.env` file:
+To use Groq for LLM requests, configure the following in your local `.env`:
 
 ```env
 LLM_PROVIDER=groq
 LLM_MODEL_NAME=openai/gpt-oss-120b
 GROQ_API_KEY=your-groq-api-key
+LLM_TIMEOUT_SECONDS=30.0
+LLM_MAX_RETRIES=2
 ```
 
-Get your API key from [Groq Console](https://console.groq.com/).
+Create or manage a key in the [Groq Console](https://console.groq.com/). Keep credentials private: never commit `.env`, paste keys into issues, or expose secrets in screenshots or logs.
 
-Keep your API key private. Never commit your `.env` file or expose API credentials in source code, logs, or screenshots.
-
-To switch back to the mock LLM, set:
+To use the deterministic mock LLM instead:
 
 ```env
 LLM_PROVIDER=mock
 ```
-
 
 ### 5. Start PostgreSQL
 
@@ -206,9 +237,9 @@ docker compose up -d
 python -m alembic upgrade head
 ```
 
-### 7. Configure development authentication
+### 7. Configure local development authentication
 
-For local development only, configure development tokens and reviewer allowlists in the PowerShell session used to start the API. Replace all token placeholders with locally generated values.
+For local development only, configure development tokens and reviewer allowlists in the PowerShell session used to start the API. Replace placeholders with locally generated development values. Do not reuse these values in a hosted environment.
 
 ```powershell
 $env:VIRA_DEV_TOKENS_JSON = '{"<customer-token>":{"caller_id":"cust-demo","role":"customer","customer_id":1},"<reviewer-token>":{"caller_id":"rev-alice","role":"human_reviewer","reviewer_id":"alice_reviewer"},"<finance-token>":{"caller_id":"fin-alice","role":"finance_reviewer","reviewer_id":"fin_alice"},"<ops-token>":{"caller_id":"ops-admin","role":"admin"}}'
@@ -220,13 +251,6 @@ $env:LOG_FORMAT = "json"
 $env:VIRA_MOCK_GATEWAY_MODE = "success"
 $env:VIRA_MOCK_EMAIL_MODE = "success"
 ```
-
-These development tokens are not suitable for production. Production requires OIDC authentication and separately provisioned authorization allowlists and secrets.
-
-#### Optional: Keycloak OIDC Login & Razorpay Test Mode
-
-- **Keycloak OIDC (Authorization Code + PKCE in Streamlit, JWT validation in FastAPI):** Set `AUTH_MODE=oidc`, `VIRA_UI_AUTH_MODE=oidc`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, `OIDC_ROLE_MAP_JSON` (mapping realm/client role names explicitly to `customer`, `human_reviewer`, `finance_reviewer`, or `admin`), `VIRA_OIDC_CLIENT_ID`, and `VIRA_OIDC_REDIRECT_URI` (see [`.env.example`](.env.example) and [docs/security.md](docs/security.md)).
-- **Razorpay Test Mode (`PAYMENT_GATEWAY_PROVIDER=razorpay`):** Set `RAZORPAY_TEST_MODE=true`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` in local `.env` (never live `rzp_live_*` keys in development/test). Refund creation sends `X-Refund-Idempotency` and zero auto-retries; incoming Razorpay webhooks verify `X-Razorpay-Signature` against raw request bytes before JSON parsing and deduplicate via `X-Razorpay-Event-Id` (or SHA-256 fallback) at `POST /api/v1/webhooks/razorpay`.
 
 ### 8. Start the FastAPI backend
 
@@ -243,16 +267,29 @@ Open a second terminal, activate the virtual environment, and run:
 python -m streamlit run app.py --server.port 8501
 ```
 
-Local endpoints:
+Local URLs:
 
-- API: http://127.0.0.1:8000
-- Streamlit: http://localhost:8501
+- Streamlit UI: http://localhost:8501
+- FastAPI: http://127.0.0.1:8000
 
-For the complete environment-variable reference and advanced configuration, see [`.env.example`](.env.example) and the documentation below.
+See [`.env.example`](.env.example) for the environment-variable reference.
 
-## Running Tests
+## Authentication
 
-Run the test suites with:
+The deployed application uses **Auth0 OIDC** for sign-in. The API validates access tokens using the configured issuer, audience, and JWKS endpoint. Application roles include:
+
+- `customer`
+- `human_reviewer`
+- `finance_reviewer`
+- `admin`
+
+Customer onboarding and privileged-role authorization are handled separately. A public customer signup must not grant reviewer, finance, or admin privileges. Privileged users must be provisioned and authorized through the configured role/allowlist process.
+
+For local-only development, the token-based configuration above may be used where enabled. Never use development tokens in a public deployment.
+
+## Tests
+
+Run the test suites from the repository root:
 
 ```powershell
 python -m pytest tests/unit -v
@@ -261,29 +298,29 @@ python -m pytest tests/e2e_browser -v
 python -m pytest -v
 ```
 
-**Previously verified test result:** 306 passed, 0 failed, and 0 skipped across unit, integration, and browser E2E tests. Re-run the suite against the current checkout to reproduce these results.
+A previous project run recorded **306 passed, 0 failed, and 0 skipped** across unit, integration, and browser E2E tests. This is a historical result, not a claim that the current checkout has just been tested. Re-run the suite after changes to verify the current result.
 
-## Repository Structure
+## Repository structure
 
 ```text
 RefundFlow-AI/
 ├── src/
-│   ├── agents/          # Five specialized AI agents
+│   ├── agents/          # Specialized analysis agents
 │   ├── api/             # FastAPI routes and authentication
-│   ├── database/        # Database models and persistence
-│   ├── graph/           # LangGraph workflow orchestration
-│   ├── rag/             # Policy RAG and vector retrieval
+│   ├── database/        # Models and persistence
+│   ├── graph/           # LangGraph orchestration
+│   ├── rag/             # Policy retrieval and vector search
 │   ├── services/        # Refund, approval, payment, reconciliation
 │   ├── ui/              # Streamlit dashboard components
-│   └── utils/           # Logging, metrics, and utilities
+│   └── utils/           # Logging, metrics, utilities
 ├── tests/
 │   ├── unit/
 │   ├── integration/
 │   └── e2e_browser/
-├── docs/                # Architecture, security, and operations docs
+├── docs/                # Architecture, security, operations docs
 ├── alembic/             # Database migrations
-├── deploy/              # Deployment and Nginx configuration
-├── scripts/             # Operational and maintenance scripts
+├── deploy/              # Deployment configuration
+├── scripts/             # Operational scripts
 ├── app.py               # Streamlit entry point
 ├── docker-compose.yml
 ├── Dockerfile
@@ -291,22 +328,24 @@ RefundFlow-AI/
 └── README.md
 ```
 
-## Security & Production Readiness
+## Limitations and production readiness
 
-The project includes security-oriented controls such as OIDC/JWKS authentication support, role-based authorization, webhook HMAC verification, replay protection, rate limiting, secret handling, health checks, operational metrics, and audit logging.
+**VIRA AI is a deployed demonstration project, not a production-ready refund processing service.**
 
-**Production deployment is not yet complete.** The current milestone integrates deterministic mock payment and email providers; no real payment processor or email provider is integrated. A production rollout still requires real external provider integrations and credentials, OIDC configuration, valid TLS certificates, approved data-retention policies, off-host encrypted backups, and configured operational schedulers.
+- The current hosted demo uses mock payment and email behavior; it is not configured to issue real refunds.
+- Render Free services can sleep after inactivity, so cold starts may affect response times.
+- The hosted ChromaDB filesystem is not persistent across ephemeral service restarts unless separately configured with durable storage. Dynamic uploads or vectors may therefore need to be re-ingested.
+- The current Render and Neon regions are different, which can increase database latency.
+- Production use would require a reviewed payment-provider integration, reliable email delivery, durable vector/file storage, backups and recovery drills, monitoring and alerting, data-retention controls, and a completed security/release review.
 
-The demo policy documents are fictional examples for local development and testing, not real company or legal refund policies.
+The included demo policy documents are fictional examples for development and testing, not real company policies or legal advice. Review the [Release Checklist](docs/release_checklist.md) before considering any production rollout.
 
-Review the [Release Checklist](docs/release_checklist.md) before any production deployment.
-
-## Detailed Documentation
+## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Security](docs/security.md)
-- [Privacy & Retention](docs/privacy_and_retention.md)
-- [Deployment & Recovery](docs/deployment_and_recovery.md)
+- [Privacy and Retention](docs/privacy_and_retention.md)
+- [Deployment and Recovery](docs/deployment_and_recovery.md)
 - [Operations Runbook](docs/operations_runbook.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Release Checklist](docs/release_checklist.md)
@@ -319,4 +358,4 @@ Review the [Release Checklist](docs/release_checklist.md) before any production 
 
 ---
 
-*Built as a practical exploration of multi-agent AI orchestration, RAG, workflow automation, financial safety, and human-supervised decision systems.*
+*Built as a practical project exploring multi-agent AI orchestration, RAG, workflow automation, financial safeguards, and human-supervised decision systems.*
