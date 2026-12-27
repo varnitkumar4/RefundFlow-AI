@@ -254,3 +254,158 @@ def test_get_or_create_customer_by_oidc_sub_recovers_from_concurrent_insert_race
     finally:
         s.close()
         engine.dispose()
+
+
+def test_get_or_create_customer_by_oidc_sub_recovers_from_toctou_between_sub_and_email_lookup():
+    """Concurrent commit of the exact same (oidc_sub, email) between sub and email checks must succeed idempotently,
+    while conflicting sub, unlinked email, or anonymized records must still fail closed.
+    """
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+
+    import src.database.crud.customer as customer_crud
+
+    real_get_email = customer_crud.get_customer_by_email
+    try:
+        # 1. Same (sub, email) committed between sub lookup and email lookup -> returns winner idempotently
+        s_loser = Session()
+        inserted_winner_id: dict[str, int] = {}
+
+        def _commit_same_user_before_email_lookup(db_sess, email_val):
+            if not inserted_winner_id.get("triggered"):
+                inserted_winner_id["triggered"] = 1
+                s_win = Session()
+                try:
+                    win = customer_crud.get_or_create_customer_by_oidc_sub(
+                        s_win,
+                        sub="auth0|toctou-same-sub",
+                        email="toctou.same@example.com",
+                        email_verified=True,
+                        name="Winner Thread",
+                    )
+                    inserted_winner_id["winner"] = win.customer_id
+                finally:
+                    s_win.close()
+            return real_get_email(db_sess, email_val)
+
+        customer_crud.get_customer_by_email = _commit_same_user_before_email_lookup
+        resolved = customer_crud.get_or_create_customer_by_oidc_sub(
+            s_loser,
+            sub="auth0|toctou-same-sub",
+            email="TOCTOU.Same@Example.com",
+            email_verified=True,
+            name="Loser Thread",
+        )
+        assert resolved.customer_id == inserted_winner_id["winner"]
+        assert resolved.oidc_sub == "auth0|toctou-same-sub"
+        s_loser.close()
+
+        # 2. Different sub or unlinked email committed between lookups MUST still fail closed (403 conflict)
+        s_conflict = Session()
+        seeded_conflict: dict[str, bool] = {}
+
+        def _commit_different_sub_before_email_lookup(db_sess, email_val):
+            if "done" not in seeded_conflict:
+                seeded_conflict["done"] = True
+                s_other = Session()
+                try:
+                    customer_crud.get_or_create_customer_by_oidc_sub(
+                        s_other,
+                        sub="auth0|legit-owner-sub",
+                        email="shared.email@example.com",
+                        email_verified=True,
+                        name="Legit Owner",
+                    )
+                finally:
+                    s_other.close()
+            return real_get_email(db_sess, email_val)
+
+        customer_crud.get_customer_by_email = _commit_different_sub_before_email_lookup
+        with pytest.raises(CustomerIdentityConflictError):
+            customer_crud.get_or_create_customer_by_oidc_sub(
+                s_conflict,
+                sub="auth0|attacker-sub",
+                email="shared.email@example.com",
+                email_verified=True,
+                name="Attacker",
+            )
+        s_conflict.close()
+
+        # 3. Unlinked email (oidc_sub=None) created between lookups MUST fail closed (never auto-links)
+        s_unlinked = Session()
+        seeded_unlinked: dict[str, bool] = {}
+
+        def _commit_unlinked_before_email_lookup(db_sess, email_val):
+            if "done" not in seeded_unlinked:
+                seeded_unlinked["done"] = True
+                s_legacy = Session()
+                try:
+                    create_customer(
+                        s_legacy,
+                        CustomerCreate(name="Legacy Customer", email="legacy.race@example.com"),
+                    )
+                finally:
+                    s_legacy.close()
+            return real_get_email(db_sess, email_val)
+
+        customer_crud.get_customer_by_email = _commit_unlinked_before_email_lookup
+        with pytest.raises(CustomerIdentityConflictError):
+            customer_crud.get_or_create_customer_by_oidc_sub(
+                s_unlinked,
+                sub="auth0|late-oidc-sub",
+                email="legacy.race@example.com",
+                email_verified=True,
+                name="Late OIDC",
+            )
+        s_unlinked.close()
+
+        # 4. Anonymized/redacted row committed between lookups MUST still fail closed
+        s_redacted = Session()
+        seeded_redacted: dict[str, bool] = {}
+
+        def _commit_redacted_before_email_lookup(db_sess, email_val):
+            if not seeded_redacted.get("done"):
+                seeded_redacted["done"] = True
+                from src.database.models import Customer
+
+                s_anon = Session()
+                try:
+                    s_anon.add(
+                        Customer(
+                            name="Anonymized Customer",
+                            email="anon-1@redacted.invalid",
+                            oidc_sub="auth0|anon-race-sub",
+                        )
+                    )
+                    s_anon.commit()
+                finally:
+                    s_anon.close()
+                # Also test case where email lookup returns a redacted customer row
+                return Customer(
+                    customer_id=999999,
+                    name="Anonymized Customer",
+                    email="anon-1@redacted.invalid",
+                    oidc_sub="auth0|anon-race-sub",
+                )
+            return real_get_email(db_sess, email_val)
+
+        customer_crud.get_customer_by_email = _commit_redacted_before_email_lookup
+        with pytest.raises(CustomerIdentityConflictError):
+            customer_crud.get_or_create_customer_by_oidc_sub(
+                s_redacted,
+                sub="auth0|anon-race-sub",
+                email="anon.race@example.com",
+                email_verified=True,
+                name="Anon Retry",
+            )
+        s_redacted.close()
+    finally:
+        customer_crud.get_customer_by_email = real_get_email
+        engine.dispose()

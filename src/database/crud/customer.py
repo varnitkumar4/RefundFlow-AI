@@ -164,6 +164,12 @@ def get_or_create_customer_by_oidc_sub(
     normalized_email = str(validated.email).strip().lower()
     existing_by_email = get_customer_by_email(db, normalized_email)
     if existing_by_email is not None:
+        if _is_redacted_customer(existing_by_email):
+            raise CustomerIdentityConflictError(
+                "Customer account has been anonymized; manual verification is required"
+            )
+        if existing_by_email.oidc_sub == clean_sub:
+            return existing_by_email
         raise CustomerIdentityConflictError(
             "Customer email already exists without a matching OIDC subject; manual account linking is required"
         )

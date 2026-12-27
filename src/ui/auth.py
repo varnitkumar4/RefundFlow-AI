@@ -17,6 +17,9 @@ from src.ui.oidc import (
     get_shared_pkce_store,
     verify_id_token_nonce,
 )
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 SESSION_TOKEN_KEY = "_vira_auth_token"
 SESSION_CALLER_KEY = "_vira_auth_caller"
@@ -138,31 +141,54 @@ def login_with_oidc_code(
         raise OIDCAuthenticationError("VIRA_OIDC_CLIENT_ID is not configured")
 
     store = pkce_store or get_shared_pkce_store()
-    pending = store.consume(state)
-    endpoints = resolve_oidc_endpoints(config, transport=transport)
+    try:
+        pending = store.consume(state)
+    except Exception as exc:
+        logger.warning("OIDC login failed at stage=pkce_consume exc=%s", type(exc).__name__)
+        raise
+
+    try:
+        endpoints = resolve_oidc_endpoints(config, transport=transport)
+    except Exception as exc:
+        logger.warning("OIDC login failed at stage=discovery exc=%s", type(exc).__name__)
+        raise
+
     client_secret = (os.getenv("OIDC_CLIENT_SECRET") or "").strip() or None
 
-    token_set = exchange_authorization_code(
-        token_endpoint=endpoints.token_endpoint,
-        client_id=config.oidc_client_id,
-        code=code,
-        redirect_uri=pending.redirect_uri,
-        code_verifier=pending.code_verifier,
-        client_secret=client_secret,
-        timeout_seconds=config.api_timeout_seconds,
-        allow_localhost_http=allow_localhost_http_for_ui_env(),
-        transport=transport,
-    )
-    verify_id_token_nonce(token_set.id_token, pending.nonce)
+    try:
+        token_set = exchange_authorization_code(
+            token_endpoint=endpoints.token_endpoint,
+            client_id=config.oidc_client_id,
+            code=code,
+            redirect_uri=pending.redirect_uri,
+            code_verifier=pending.code_verifier,
+            client_secret=client_secret,
+            timeout_seconds=config.api_timeout_seconds,
+            allow_localhost_http=allow_localhost_http_for_ui_env(),
+            transport=transport,
+        )
+    except Exception as exc:
+        logger.warning("OIDC login failed at stage=token_exchange exc=%s", type(exc).__name__)
+        raise
 
-    return login_with_token(
-        api_client=api_client,
-        token=token_set.access_token,
-        session_state=session_state,
-        expires_in=token_set.expires_in,
-        id_token=token_set.id_token,
-        now_fn=now_fn,
-    )
+    try:
+        verify_id_token_nonce(token_set.id_token, pending.nonce)
+    except Exception as exc:
+        logger.warning("OIDC login failed at stage=nonce_verify exc=%s", type(exc).__name__)
+        raise
+
+    try:
+        return login_with_token(
+            api_client=api_client,
+            token=token_set.access_token,
+            session_state=session_state,
+            expires_in=token_set.expires_in,
+            id_token=token_set.id_token,
+            now_fn=now_fn,
+        )
+    except Exception as exc:
+        logger.warning("OIDC login failed at stage=backend_auth_me exc=%s", type(exc).__name__)
+        raise
 
 
 def logout(session_state: MutableMapping[str, Any]) -> None:

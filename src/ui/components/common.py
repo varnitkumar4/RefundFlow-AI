@@ -591,6 +591,277 @@ def apply_dashboard_styles() -> None:
     )
 
 
+def apply_login_styles() -> None:
+    """Apply dark navy/indigo fintech gradient styling and responsive split layout for login."""
+    st.markdown(
+        """
+        <style>
+        /* Hide sidebar & developer Deploy toolbar on public authentication view */
+        [data-testid="stSidebar"],
+        [data-testid="collapsedControl"],
+        [data-testid="stToolbar"] {
+            display: none !important;
+        }
+
+        [data-testid="stHeader"] {
+            background: transparent !important;
+            border-bottom: none !important;
+        }
+
+        /* Rich dark navy/indigo canvas with electric blue, purple & cyan radial accents */
+        html, body, [data-testid="stAppViewContainer"], .stApp {
+            background-color: #050816 !important;
+            background-image:
+                radial-gradient(ellipse 68% 55% at 14% 18%, rgba(59, 130, 246, 0.22), transparent 62%),
+                radial-gradient(ellipse 60% 52% at 86% 22%, rgba(139, 92, 246, 0.20), transparent 60%),
+                radial-gradient(ellipse 50% 45% at 48% 92%, rgba(6, 182, 212, 0.13), transparent 65%),
+                linear-gradient(160deg, #050816 0%, #0b1129 52%, #110d2e 100%) !important;
+        }
+
+        [data-testid="stMainBlockContainer"], .block-container {
+            max-width: 1120px !important;
+            padding-top: 3.25rem !important;
+            padding-bottom: 3rem !important;
+        }
+
+        /* Left Hero Column */
+        .vira-login-hero {
+            padding: 1.25rem 1.25rem 1rem 0.25rem;
+        }
+
+        .vira-brand-lockup {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.72rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .vira-shield-badge {
+            width: 44px;
+            height: 44px;
+            border-radius: 12px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, rgba(59, 130, 246, 0.28), rgba(139, 92, 246, 0.30));
+            border: 1px solid rgba(99, 102, 241, 0.45);
+            box-shadow: 0 8px 24px rgba(59, 130, 246, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        }
+
+        .vira-brand-name {
+            font-size: 1.22rem;
+            font-weight: 700;
+            letter-spacing: -0.025em;
+            color: #f8fafc;
+            line-height: 1.15;
+        }
+
+        .vira-brand-tag {
+            font-size: 0.76rem;
+            font-weight: 500;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            color: #67e8f9;
+        }
+
+        .vira-hero-title {
+            font-size: clamp(2rem, 3.2vw, 2.75rem);
+            font-weight: 700;
+            line-height: 1.12;
+            letter-spacing: -0.035em;
+            margin: 0 0 0.85rem 0;
+            background: linear-gradient(135deg, #ffffff 0%, #c7d2fe 55%, #67e8f9 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .vira-hero-sub {
+            font-size: 1.02rem;
+            line-height: 1.55;
+            color: #cbd5e1;
+            max-width: 30rem;
+            margin: 0 0 1.65rem 0;
+        }
+
+        .vira-hero-visual {
+            position: relative;
+            border-radius: 16px;
+            padding: 1.15rem 1.25rem;
+            background: linear-gradient(145deg, rgba(15, 23, 52, 0.82), rgba(20, 24, 58, 0.62));
+            border: 1px solid rgba(129, 140, 248, 0.24);
+            box-shadow: 0 20px 48px rgba(3, 7, 24, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            overflow: hidden;
+        }
+
+        .vira-hero-flow {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 0.7rem;
+            margin-top: 0.9rem;
+        }
+
+        .vira-flow-node {
+            background: rgba(10, 15, 38, 0.72);
+            border: 1px solid rgba(99, 102, 241, 0.24);
+            border-radius: 11px;
+            padding: 0.72rem 0.75rem;
+            transition: border-color 0.18s ease, transform 0.18s ease;
+        }
+
+        .vira-flow-node:hover {
+            border-color: rgba(56, 189, 248, 0.45);
+            transform: translateY(-2px);
+        }
+
+        .vira-flow-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 9999px;
+            margin-bottom: 0.45rem;
+        }
+
+        .vira-flow-label {
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: #f1f5f9;
+            margin-bottom: 0.15rem;
+        }
+
+        .vira-flow-caption {
+            font-size: 0.72rem;
+            color: #94a3b8;
+        }
+
+        /* Right Auth Card container (Streamlit st.container(border=True)) */
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            background: linear-gradient(155deg, rgba(16, 22, 52, 0.90), rgba(14, 18, 42, 0.94)) !important;
+            border: 1px solid rgba(99, 102, 241, 0.34) !important;
+            border-radius: 18px !important;
+            padding: 1.75rem 1.65rem 1.55rem 1.65rem !important;
+            box-shadow:
+                0 24px 60px rgba(2, 6, 23, 0.68),
+                0 0 0 1px rgba(56, 189, 248, 0.08),
+                inset 0 1px 0 rgba(255, 255, 255, 0.09) !important;
+            backdrop-filter: blur(16px);
+        }
+
+        .vira-auth-header {
+            margin-bottom: 1.15rem;
+        }
+
+        .vira-auth-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.38rem;
+            padding: 0.24rem 0.65rem;
+            border-radius: 9999px;
+            font-size: 0.74rem;
+            font-weight: 600;
+            color: #67e8f9;
+            background: rgba(6, 182, 212, 0.12);
+            border: 1px solid rgba(6, 182, 212, 0.30);
+            margin-bottom: 0.85rem;
+        }
+
+        .vira-auth-title {
+            font-size: 1.65rem;
+            font-weight: 700;
+            letter-spacing: -0.03em;
+            color: #ffffff;
+            margin: 0 0 0.28rem 0;
+        }
+
+        .vira-auth-sub {
+            font-size: 0.95rem;
+            color: #a5b4fc;
+            margin: 0;
+        }
+
+        /* Vibrant gradient primary buttons on login page */
+        .stLinkButton > a[kind="primary"],
+        [data-testid="stLinkButton"] > a[kind="primary"],
+        button[kind="primaryFormSubmit"],
+        [data-testid="stBaseButton-primaryFormSubmit"],
+        [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"] {
+            background: linear-gradient(135deg, #3b82f6 0%, #6366f1 55%, #8b5cf6 100%) !important;
+            border: 1px solid rgba(165, 180, 252, 0.38) !important;
+            border-radius: 10px !important;
+            color: #ffffff !important;
+            font-weight: 600 !important;
+            min-height: 2.75rem !important;
+            box-shadow: 0 10px 26px rgba(79, 70, 229, 0.38) !important;
+            transition: transform 0.16s ease, box-shadow 0.16s ease, filter 0.16s ease !important;
+        }
+
+        .stLinkButton > a[kind="primary"]:hover,
+        [data-testid="stLinkButton"] > a[kind="primary"]:hover,
+        button[kind="primaryFormSubmit"]:hover,
+        [data-testid="stBaseButton-primaryFormSubmit"]:hover,
+        [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover {
+            transform: translateY(-1px) !important;
+            filter: brightness(1.07) !important;
+            box-shadow: 0 14px 32px rgba(99, 102, 241, 0.5) !important;
+        }
+
+        /* Keep dev form seamless inside right auth card */
+        [data-testid="stVerticalBlockBorderWrapper"] [data-testid="stForm"] {
+            background: transparent !important;
+            border: none !important;
+            padding: 0.25rem 0 0 0 !important;
+        }
+
+        [data-testid="stTextInput"] input {
+            background-color: rgba(7, 11, 28, 0.85) !important;
+            border: 1px solid rgba(129, 140, 248, 0.28) !important;
+            border-radius: 10px !important;
+        }
+
+        [data-testid="stTextInput"] input:focus {
+            border-color: #38bdf8 !important;
+            box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22) !important;
+        }
+
+        /* Responsive tablet & mobile adjustments */
+        @media (max-width: 1024px) {
+            [data-testid="stMainBlockContainer"], .block-container {
+                padding-top: 2rem !important;
+                padding-left: 1.5rem !important;
+                padding-right: 1.5rem !important;
+            }
+            .vira-login-hero {
+                padding: 0.5rem 0 0.75rem 0;
+            }
+        }
+
+        @media (max-width: 768px) {
+            [data-testid="stMainBlockContainer"], .block-container {
+                padding-top: 1rem !important;
+                padding-left: 1rem !important;
+                padding-right: 1rem !important;
+            }
+            .vira-brand-lockup {
+                margin-bottom: 0.85rem;
+            }
+            .vira-hero-sub {
+                margin-bottom: 1rem;
+                font-size: 0.94rem;
+            }
+            .vira-hero-visual {
+                padding: 0.75rem 0.85rem;
+            }
+            .vira-hero-flow {
+                display: none;
+            }
+            [data-testid="stVerticalBlockBorderWrapper"] {
+                padding: 1.25rem 1.1rem !important;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def format_status_badge(status_value: str | None) -> str:
     if not status_value:
         return "⚪ Unknown"

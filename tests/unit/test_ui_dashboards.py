@@ -258,3 +258,55 @@ def test_operations_counts_to_rows_formats_and_handles_empty():
         {"Refund Status": "pending_approval", "Count": 4},
         {"Refund Status": "executed", "Count": 9},
     ]
+
+
+def test_oidc_login_renders_clean_primary_cta_without_technical_jargon(monkeypatch):
+    from src.ui import app as ui_app
+    from src.ui.config import UIConfig
+    from src.ui.oidc import OIDCDiscoveryMetadata
+
+    rendered_markdown: list[str] = []
+    rendered_links: list[tuple[str, str]] = []
+
+    class _CleanQueryParams(dict):
+        def clear(self):
+            super().clear()
+
+    monkeypatch.setattr(ui_app.st, "query_params", _CleanQueryParams())
+    monkeypatch.setattr(ui_app.st, "markdown", lambda body, **_kw: rendered_markdown.append(str(body)))
+    monkeypatch.setattr(
+        ui_app.st,
+        "link_button",
+        lambda label, url, **_kw: rendered_links.append((str(label), str(url))),
+    )
+    monkeypatch.setattr(
+        ui_app,
+        "resolve_oidc_endpoints",
+        lambda _cfg: OIDCDiscoveryMetadata(
+            issuer="https://tenant.auth0.com",
+            authorization_endpoint="https://tenant.auth0.com/authorize",
+            token_endpoint="https://tenant.auth0.com/oauth/token",
+        ),
+    )
+
+    cfg = UIConfig(
+        api_base_url="https://api.example.onrender.com",
+        auth_mode="oidc",
+        oidc_client_id="client-abc",
+        oidc_issuer="https://tenant.auth0.com",
+        oidc_redirect_uri="https://ui.example.onrender.com",
+    )
+    base_client = ViraAPIClient(base_url="http://api.local", transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
+
+    ui_app._render_login_hero()
+    ui_app._render_oidc_login(base_client, cfg)
+
+    assert len(rendered_links) == 1
+    cta_label, auth_url = rendered_links[0]
+    assert cta_label == "Continue with VIRA AI"
+    assert "code_challenge_method=S256" in auth_url
+    assert "response_type=code" in auth_url
+
+    combined_copy = "\n".join(rendered_markdown)
+    for forbidden in ("PKCE", "RBAC", "API Status", "Chroma", "PostgresSaver", "GET /api/v1"):
+        assert forbidden not in combined_copy

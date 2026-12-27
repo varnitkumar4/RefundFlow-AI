@@ -274,3 +274,96 @@ def test_backend_settings_still_requires_postgres_and_groq_credentials(monkeypat
     # Re-exports in src.config.settings stay backward compatible with src.config.validation
     assert settings_mod.is_dev_or_test_env is validation_mod.is_dev_or_test_env
     assert settings_mod.validate_external_https_url is validation_mod.validate_external_https_url
+
+
+def test_oidc_callback_error_and_stage_logging_never_leak_secrets(caplog, monkeypatch):
+    import logging
+
+    from src.ui import app as ui_app
+    from src.ui import auth as ui_auth
+    from src.ui.config import UIConfig
+    from src.ui.oidc import OIDCAuthenticationError, PKCETransactionStore
+
+    # 1. Sanitizer accepts standard OAuth error tokens and masks unsafe payloads
+    assert ui_app._sanitize_oauth_error_code("access_denied") == "access_denied"
+    assert ui_app._sanitize_oauth_error_code("unauthorized_client") == "unauthorized_client"
+    assert (
+        ui_app._sanitize_oauth_error_code("secret=abc token=xyz <script>")
+        == "invalid_or_unknown_error"
+    )
+
+    # 2. Callback ?error= logs stage=callback_error and oauth_error without leaking error_description
+    class _FakeQueryParams(dict):
+        def clear(self):
+            super().clear()
+
+    fake_qp = _FakeQueryParams(
+        {
+            "error": "access_denied",
+            "error_description": "SENSITIVE_DESC_DO_NOT_LOG",
+        }
+    )
+    shown_errors: list[str] = []
+    monkeypatch.setattr(ui_app.st, "query_params", fake_qp)
+    monkeypatch.setattr(ui_app.st, "error", lambda msg: shown_errors.append(msg))
+    monkeypatch.setattr(ui_app.st, "write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ui_app,
+        "resolve_oidc_endpoints",
+        lambda _cfg: (_ for _ in ()).throw(OIDCAuthenticationError("offline")),
+    )
+
+    cfg = UIConfig(
+        api_base_url="https://api.example.onrender.com",
+        auth_mode="oidc",
+        oidc_client_id="client-123",
+        oidc_issuer="https://tenant.auth0.com",
+        oidc_redirect_uri="https://ui.example.onrender.com",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        ui_app._render_oidc_login(_mock_client(lambda _r: httpx.Response(200)), cfg)
+
+    assert "Identity provider sign-in was declined or returned an error." in shown_errors
+    assert "stage=callback_error oauth_error=access_denied" in caplog.text
+    assert "SENSITIVE_DESC_DO_NOT_LOG" not in caplog.text
+
+    # 3. Token exchange / PKCE failure logs stage & exception class only (zero secrets/codes/verifiers)
+    store = PKCETransactionStore(ttl_seconds=300.0)
+    pending = store.create(redirect_uri="https://ui.example.onrender.com")
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "SUPER_SECRET_CLIENT_SECRET")
+
+    def _fail_token_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/openid-configuration"):
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://tenant.auth0.com",
+                    "authorization_endpoint": "https://tenant.auth0.com/authorize",
+                    "token_endpoint": "https://tenant.auth0.com/oauth/token",
+                },
+            )
+        return httpx.Response(401, json={"error": "unauthorized_client"})
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(OIDCAuthenticationError):
+            ui_auth.login_with_oidc_code(
+                api_client=_mock_client(lambda _r: httpx.Response(200)),
+                code="AUTH_CODE_SECRET_VALUE",
+                state=pending.state,
+                config=cfg,
+                session_state={},
+                pkce_store=store,
+                transport=httpx.MockTransport(_fail_token_transport),
+            )
+
+    assert "stage=token_exchange exc=OIDCAuthenticationError" in caplog.text
+    for sensitive in (
+        "AUTH_CODE_SECRET_VALUE",
+        "SUPER_SECRET_CLIENT_SECRET",
+        pending.code_verifier,
+        pending.state,
+        pending.nonce,
+    ):
+        assert sensitive not in caplog.text

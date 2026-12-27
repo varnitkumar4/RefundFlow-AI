@@ -175,6 +175,10 @@ def discover_keycloak_endpoints(
         ) from exc
 
     if resp.status_code != 200:
+        logger.warning(
+            "OIDC discovery rejected at stage=discovery http_status=%s",
+            resp.status_code,
+        )
         raise OIDCAuthenticationError(
             f"Identity provider discovery returned HTTP {resp.status_code}"
         )
@@ -182,11 +186,13 @@ def discover_keycloak_endpoints(
     try:
         doc = resp.json()
     except ValueError as exc:
+        logger.warning("OIDC discovery failed at stage=discovery exc=%s", type(exc).__name__)
         raise OIDCAuthenticationError(
             "Identity provider discovery returned invalid JSON"
         ) from exc
 
     if not isinstance(doc, dict):
+        logger.warning("OIDC discovery failed at stage=discovery reason=invalid_payload")
         raise OIDCAuthenticationError("Identity provider discovery payload is invalid")
 
     auth_ep = validate_external_https_url(
@@ -268,12 +274,14 @@ def verify_id_token_nonce(id_token: str | None, expected_nonce: str) -> None:
             },
         )
     except Exception as exc:
+        logger.warning("OIDC nonce check failed at stage=nonce_verify exc=%s", type(exc).__name__)
         raise OIDCAuthenticationError("Identity provider returned malformed ID token") from exc
 
     presented_nonce = claims.get("nonce")
     if not isinstance(presented_nonce, str) or not hmac.compare_digest(
         presented_nonce, expected_nonce
     ):
+        logger.warning("OIDC nonce mismatch at stage=nonce_verify")
         raise OIDCAuthenticationError("OIDC nonce validation failed")
 
 
@@ -336,15 +344,18 @@ def exchange_authorization_code(
     try:
         payload = resp.json()
     except ValueError as exc:
+        logger.warning("OIDC token parse failed at stage=token_exchange exc=%s", type(exc).__name__)
         raise OIDCAuthenticationError(
             "Identity provider returned invalid token response"
         ) from exc
 
     if not isinstance(payload, dict):
+        logger.warning("OIDC token payload invalid at stage=token_exchange")
         raise OIDCAuthenticationError("Identity provider token payload is invalid")
 
     access_token = payload.get("access_token")
     if not isinstance(access_token, str) or not access_token.strip():
+        logger.warning("OIDC token missing access_token at stage=token_exchange")
         raise OIDCAuthenticationError(
             "Identity provider response did not include an access_token"
         )

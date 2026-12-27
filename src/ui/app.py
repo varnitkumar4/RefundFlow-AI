@@ -17,9 +17,9 @@ from src.ui.auth import (
 )
 from src.ui.components import (
     apply_dashboard_styles,
+    apply_login_styles,
     render_api_error,
     render_backend_health_banner,
-    render_status_pill,
 )
 from src.ui.config import UIConfig
 from src.ui.oidc import (
@@ -92,25 +92,6 @@ def _render_oidc_login(base_client: ViraAPIClient, config: UIConfig) -> None:
             st.rerun()
             return
 
-    st.markdown(
-        """
-        <div class="vira-card">
-            <div style="font-size:1.05rem;font-weight:600;margin-bottom:0.35rem;">
-                Enterprise Single Sign-On
-            </div>
-            <div class="vira-muted" style="margin-bottom:0.75rem;">
-                Authenticate securely via OpenID Connect (Authorization Code + PKCE S256).
-                Your role and permissions are verified authoritatively by FastAPI (<code>GET /api/v1/auth/me</code>).
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
-                <span class="vira-pill vira-pill-accent">PKCE S256</span>
-                <span class="vira-pill vira-pill-success">Mandatory HITL Controls</span>
-                <span class="vira-pill vira-pill-neutral">Server-Verified RBAC</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
     try:
         endpoints = resolve_oidc_endpoints(config)
         pending = get_shared_pkce_store().create(redirect_uri=config.oidc_redirect_uri)
@@ -126,14 +107,83 @@ def _render_oidc_login(base_client: ViraAPIClient, config: UIConfig) -> None:
             "OIDC sign-in unavailable at stage=login_url_setup exc=%s",
             type(cfg_err).__name__,
         )
-        st.error(f"OIDC login is unavailable: {cfg_err}")
+        st.error("Sign-in is temporarily unavailable. Please try again shortly.")
     else:
         st.link_button(
-            "Sign in with Single Sign-On (OIDC + PKCE)",
+            "Continue with VIRA AI",
             login_url,
             type="primary",
             use_container_width=True,
         )
+
+
+def _render_login_hero() -> None:
+    """Render the left-side branding, headline, and AI refund visual illustration."""
+    st.markdown(
+        """
+        <div class="vira-login-hero">
+            <div class="vira-brand-lockup">
+                <div class="vira-shield-badge" aria-hidden="true">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <defs>
+                            <linearGradient id="viraShieldGrad" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+                                <stop offset="0%" stop-color="#38bdf8"/>
+                                <stop offset="55%" stop-color="#818cf8"/>
+                                <stop offset="100%" stop-color="#c084fc"/>
+                            </linearGradient>
+                        </defs>
+                        <path d="M12 2.5L4.5 5.8V11.4C4.5 16.4 7.7 20.9 12 22.3C16.3 20.9 19.5 16.4 19.5 11.4V5.8L12 2.5Z" stroke="url(#viraShieldGrad)" stroke-width="1.8" fill="rgba(99,102,241,0.18)"/>
+                        <path d="M9.2 12.1L11.1 14L15.1 9.9" stroke="#67e8f9" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </div>
+                <div>
+                    <div class="vira-brand-name">VIRA AI</div>
+                    <div class="vira-brand-tag">RefundFlow AI</div>
+                </div>
+            </div>
+            <h1 class="vira-hero-title">Smart, transparent refund resolution.</h1>
+            <p class="vira-hero-sub">
+                Submit refund requests, share evidence, and track every step with AI-assisted clarity.
+            </p>
+            <div class="vira-hero-visual" aria-hidden="true">
+                <svg width="100%" height="92" viewBox="0 0 420 92" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                        <linearGradient id="viraLineGrad" x1="24" y1="46" x2="396" y2="46" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#38bdf8"/>
+                            <stop offset="50%" stop-color="#6366f1"/>
+                            <stop offset="100%" stop-color="#a855f7"/>
+                        </linearGradient>
+                    </defs>
+                    <path d="M36 46 H196 M224 46 H384" stroke="url(#viraLineGrad)" stroke-width="2" stroke-dasharray="5 5" opacity="0.85"/>
+                    <circle cx="36" cy="46" r="16" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1.5"/>
+                    <path d="M30 46L34 50L42 42" stroke="#67e8f9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    <circle cx="210" cy="46" r="24" fill="rgba(99,102,241,0.22)" stroke="#818cf8" stroke-width="1.75"/>
+                    <path d="M210 34L213 42L221 45L213 48L210 56L207 48L199 45L207 42L210 34Z" fill="#c7d2fe"/>
+                    <circle cx="384" cy="46" r="16" fill="rgba(168,85,247,0.16)" stroke="#c084fc" stroke-width="1.5"/>
+                    <circle cx="384" cy="46" r="5" fill="#e9d5ff"/>
+                </svg>
+                <div class="vira-hero-flow">
+                    <div class="vira-flow-node">
+                        <div class="vira-flow-dot" style="background:#38bdf8;"></div>
+                        <div class="vira-flow-label">Request</div>
+                        <div class="vira-flow-caption">Guided intake</div>
+                    </div>
+                    <div class="vira-flow-node">
+                        <div class="vira-flow-dot" style="background:#818cf8;"></div>
+                        <div class="vira-flow-label">AI Check</div>
+                        <div class="vira-flow-caption">Instant review</div>
+                    </div>
+                    <div class="vira-flow-node">
+                        <div class="vira-flow-dot" style="background:#c084fc;"></div>
+                        <div class="vira-flow-label">Updates</div>
+                        <div class="vira-flow-caption">Clear timeline</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def main() -> None:
@@ -149,6 +199,74 @@ def main() -> None:
     config = UIConfig.from_env()
     base_client = ViraAPIClient(config=config)
 
+    caller = get_authenticated_caller(st.session_state)
+    token = get_auth_token(st.session_state)
+
+    if caller is None or token is None:
+        apply_login_styles()
+        service_unavailable = False
+        try:
+            base_client.health()
+        except ViraAPIError:
+            service_unavailable = True
+
+        left_col, right_col = st.columns([1.15, 1.0], gap="large", vertical_alignment="center")
+        with left_col:
+            _render_login_hero()
+
+        with right_col:
+            with st.container(border=True):
+                st.markdown(
+                    """
+                    <div class="vira-auth-header">
+                        <div class="vira-auth-badge">🛡️ VIRA AI Account</div>
+                        <h2 class="vira-auth-title">Welcome Back</h2>
+                        <p class="vira-auth-sub">Sign in to manage your refunds.</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                if service_unavailable:
+                    st.warning("Service Unavailable: Please try again in a moment.")
+
+                pending_rp_logout = st.session_state.pop("_vira_pending_rp_logout_url", None)
+                if pending_rp_logout:
+                    st.info("You have signed out. Complete provider sign-out below if needed.")
+                    st.link_button("Finish Sign-Out", str(pending_rp_logout), use_container_width=True)
+
+                if config.is_oidc_enabled:
+                    _render_oidc_login(base_client, config)
+                    return
+
+                st.caption("Developer Token Mode")
+                with st.form("vira_login_form"):
+                    raw_token = st.text_input(
+                        "Development Bearer Token",
+                        type="password",
+                        placeholder="Enter development bearer token...",
+                    )
+                    submit_login = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+
+                if submit_login:
+                    try:
+                        identity = login_with_token(
+                            api_client=base_client,
+                            token=raw_token,
+                            session_state=st.session_state,
+                        )
+                    except ValueError as val_err:
+                        st.error(str(val_err))
+                    except ViraAPIError as api_err:
+                        render_api_error(api_err)
+                    else:
+                        st.success(f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')}).")
+                        st.rerun()
+        return
+
+    role = str(caller.get("role") or "")
+    allowed_pages = get_allowed_pages_for_role(role)
+
     st.sidebar.markdown(
         """
         <div class="vira-sidebar-brand">
@@ -158,73 +276,9 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
-    render_backend_health_banner(base_client)
+    if role != "customer":
+        render_backend_health_banner(base_client)
     st.sidebar.divider()
-
-    caller = get_authenticated_caller(st.session_state)
-    token = get_auth_token(st.session_state)
-
-    if caller is None or token is None:
-        _, center_col, _ = st.columns([0.75, 2.2, 0.75])
-        with center_col:
-            st.title("VIRA AI – RefundFlow AI")
-            st.caption(
-                "Intelligent Refund Resolution Platform with Mandatory Human-in-the-Loop Governance"
-            )
-            pending_rp_logout = st.session_state.pop("_vira_pending_rp_logout_url", None)
-            if pending_rp_logout:
-                st.info("Signed out locally. Complete identity provider session logout below if desired:")
-                st.link_button("Finish Single Sign-Out", str(pending_rp_logout))
-
-            if config.is_oidc_enabled:
-                _render_oidc_login(base_client, config)
-                return
-
-            st.markdown(
-                """
-                <div class="vira-card">
-                    <div style="font-size:1.02rem;font-weight:600;margin-bottom:0.3rem;">
-                        Development Bearer Authentication
-                    </div>
-                    <div class="vira-muted">
-                        Sign in with a backend-issued Bearer token. Role and access boundaries are
-                        enforced server-side via <code>GET /api/v1/auth/me</code>.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.warning(
-                "Development Authentication Notice: `DevTokenAuthenticator` is strictly for local development "
-                "and automated testing — never for production deployments."
-            )
-
-            with st.form("vira_login_form"):
-                raw_token = st.text_input(
-                    "Development Bearer Token",
-                    type="password",
-                    placeholder="Enter token configured in VIRA_DEV_TOKENS_JSON...",
-                )
-                submit_login = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-
-            if submit_login:
-                try:
-                    identity = login_with_token(
-                        api_client=base_client,
-                        token=raw_token,
-                        session_state=st.session_state,
-                    )
-                except ValueError as val_err:
-                    st.error(str(val_err))
-                except ViraAPIError as api_err:
-                    render_api_error(api_err)
-                else:
-                    st.success(f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')}).")
-                    st.rerun()
-        return
-
-    role = str(caller.get("role") or "")
-    allowed_pages = get_allowed_pages_for_role(role)
 
     st.sidebar.markdown(
         '<div class="vira-role-label">Authenticated Session</div>',
