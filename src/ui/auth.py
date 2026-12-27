@@ -1,4 +1,4 @@
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import hashlib
@@ -260,6 +260,13 @@ ROLE_ALLOWED_PAGES: dict[str, tuple[str, ...]] = {
     "admin": ("operations_dashboard",),
 }
 
+PAGE_LABELS: dict[str, str] = {
+    "customer_portal": "Customer Portal",
+    "reviewer_dashboard": "Human Reviewer Dashboard",
+    "reconciliation_dashboard": "Finance & Reconciliation Dashboard",
+    "operations_dashboard": "Operations Dashboard",
+}
+
 
 def init_auth_state(session_state: MutableMapping[str, Any]) -> None:
     session_state.setdefault(SESSION_TOKEN_KEY, None)
@@ -271,6 +278,23 @@ def init_auth_state(session_state: MutableMapping[str, Any]) -> None:
     session_state.setdefault(SESSION_COOKIE_CLEAR_KEY, False)
 
 
+def get_caller_roles(caller: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Return deduplicated verified roles from backend `/auth/me` caller payload."""
+    if not isinstance(caller, Mapping):
+        return ()
+    ordered: list[str] = []
+    raw_roles = caller.get("roles")
+    if isinstance(raw_roles, (list, tuple)):
+        for item in raw_roles:
+            clean = str(item or "").strip()
+            if clean and clean not in ordered:
+                ordered.append(clean)
+    primary = str(caller.get("role") or "").strip()
+    if primary and primary not in ordered:
+        ordered.insert(0, primary)
+    return tuple(ordered)
+
+
 def get_allowed_pages_for_role(role: str | None) -> tuple[str, ...]:
     """Return permitted UI page keys strictly from backend-verified role."""
     if not role:
@@ -278,8 +302,20 @@ def get_allowed_pages_for_role(role: str | None) -> tuple[str, ...]:
     return ROLE_ALLOWED_PAGES.get(role.strip(), ())
 
 
-def has_page_access(role: str | None, page_key: str) -> bool:
-    return page_key in get_allowed_pages_for_role(role)
+def get_allowed_pages_for_roles(roles: Sequence[str] | str | None) -> tuple[str, ...]:
+    """Return union of permitted UI page keys for a caller's verified roles."""
+    if isinstance(roles, str) or roles is None:
+        return get_allowed_pages_for_role(roles)
+    ordered_pages: list[str] = []
+    for role in roles:
+        for page in get_allowed_pages_for_role(str(role)):
+            if page not in ordered_pages:
+                ordered_pages.append(page)
+    return tuple(ordered_pages)
+
+
+def has_page_access(role_or_roles: Sequence[str] | str | None, page_key: str) -> bool:
+    return page_key in get_allowed_pages_for_roles(role_or_roles)
 
 
 def resolve_oidc_endpoints(
@@ -352,8 +388,9 @@ def login_with_token(
     authed_client = api_client.with_token(cleaned)
     identity = authed_client.get_current_identity(auth_action="login")
 
-    role = str(identity.get("role") or "")
-    if not get_allowed_pages_for_role(role):
+    roles = get_caller_roles(identity)
+    if not get_allowed_pages_for_roles(roles):
+        role = str(identity.get("role") or "")
         raise ValueError(
             f"Authenticated role '{role}' has no permitted dashboard in this UI."
         )
@@ -574,8 +611,8 @@ def _refresh_record_with_oidc(
             logger.warning("OIDC session refresh failed exc=%s", type(exc).__name__)
             return None
 
-        role = str(identity.get("role") or "")
-        if not get_allowed_pages_for_role(role):
+        roles = get_caller_roles(identity)
+        if not get_allowed_pages_for_roles(roles):
             return None
 
         refresh_now = float(now_fn())
@@ -731,8 +768,8 @@ def restore_session_from_cookie(
                     exc.error_code,
                 )
         else:
-            role = str(identity.get("role") or "")
-            if not get_allowed_pages_for_role(role):
+            roles = get_caller_roles(identity)
+            if not get_allowed_pages_for_roles(roles):
                 store.delete_session(cookie_handle)
                 logout(
                     session_state,

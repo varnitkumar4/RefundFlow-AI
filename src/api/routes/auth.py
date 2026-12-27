@@ -81,6 +81,7 @@ def get_authenticated_caller_identity(
     return CallerIdentityResponse(
         caller_id=caller.caller_id,
         role=caller.role,
+        roles=list(caller.roles),
         customer_id=caller.customer_id,
         reviewer_id=caller.reviewer_id,
         is_dev_auth=caller.is_dev_auth,

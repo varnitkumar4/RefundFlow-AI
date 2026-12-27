@@ -684,14 +684,35 @@ def test_operations_login_activity_dashboard_filters_pagination_and_empty_state(
         def button(self, *_a, **_kw):
             return False
 
+        def container(self):
+            return self
+
     # 1. Non-admin access is rejected immediately in UI too
     errors: list[str] = []
     monkeypatch.setattr(ops_page.st, "error", lambda msg: errors.append(str(msg)))
     ops_page.render_operations_dashboard(
         client=ViraAPIClient(base_url="http://api.local", token="t"),
-        caller={"caller_id": "cust-1", "role": "customer"},
+        caller={"caller_id": "cust-1", "role": "customer", "roles": ["customer"]},
     )
     assert any("admin" in e.lower() for e in errors)
+
+    # Multi-role caller carrying human_reviewer + admin passes the UI admin dashboard check
+    monkeypatch.setattr(ops_page.st, "title", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ops_page, "render_page_banner", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ops_page, "render_flash_feedback", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ops_page.st, "empty", lambda: _Ctx())
+    monkeypatch.setattr(ops_page.st, "columns", lambda spec: [_Ctx() for _ in (spec if isinstance(spec, list) else range(spec))])
+    monkeypatch.setattr(ops_page.st, "spinner", lambda *_a, **_kw: _Ctx())
+    monkeypatch.setattr(ops_page, "render_api_error", lambda exc: errors.append(exc.error_code))
+    ops_page.render_operations_dashboard(
+        client=ViraAPIClient(
+            base_url="http://api.local",
+            token="t",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(503, json={"error_code": "API_503", "message": "down"})),
+        ),
+        caller={"caller_id": "ops_rev", "role": "human_reviewer", "roles": ["human_reviewer", "admin"]},
+    )
+    assert errors[-1] == "API_503"
 
     # 2. Query builder & row formatting
     params = ops_page.build_login_activity_query_params(

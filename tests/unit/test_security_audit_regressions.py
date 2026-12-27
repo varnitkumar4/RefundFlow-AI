@@ -247,3 +247,42 @@ def test_webhook_hmac_requires_exact_raw_bytes_and_logger_redacts_secrets():
     exc_msg = sanitize_exception_message(RuntimeError("token=secret999 failed for alice@example.com"))
     assert "secret999" not in exc_msg
     assert "alice@example.com" not in exc_msg
+
+
+def test_multi_role_dependency_enforcement_and_allowlist_isolation():
+    multi_caller = AuthenticatedCaller(
+        caller_id="ops_varnit",
+        role="admin",
+        roles=("admin", "human_reviewer"),
+        reviewer_id="varnit_reviewer",
+        is_dev_auth=True,
+    )
+
+    assert require_ops_caller(multi_caller, lambda oid: oid == "ops_varnit") == multi_caller
+    assert require_human_reviewer_caller(multi_caller) == multi_caller
+
+    # Unallowlisted admin is still rejected even when multi-role
+    with pytest.raises(HTTPException) as exc_unlisted:
+        require_ops_caller(multi_caller, lambda oid: oid == "other_ops")
+    assert exc_unlisted.value.status_code == 403
+
+    # Finance and Customer endpoints stay denied unless explicitly granted
+    with pytest.raises(HTTPException) as exc_fin:
+        require_finance_reviewer_caller(multi_caller)
+    assert exc_fin.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_cust:
+        require_customer_caller(multi_caller)
+    assert exc_cust.value.status_code == 403
+
+    # Single-role admin with stray reviewer_id fails closed
+    admin_only_stray = AuthenticatedCaller(
+        caller_id="ops_only",
+        role="admin",
+        roles=("admin",),
+        reviewer_id="varnit_reviewer",
+        is_dev_auth=True,
+    )
+    with pytest.raises(HTTPException) as exc_stray:
+        require_ops_caller(admin_only_stray, lambda oid: oid == "ops_only")
+    assert exc_stray.value.status_code == 403

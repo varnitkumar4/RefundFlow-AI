@@ -122,6 +122,7 @@ def record_caller_auth_event(
     request_id: str | None = None,
 ) -> None:
     """Persist an authenticated lifecycle event using strictly backend-verified caller context."""
+    role_summary = ",".join(caller.roles) if getattr(caller, "roles", None) else caller.role
     record_login_activity_safely(
         db,
         event_type=event_type,
@@ -131,7 +132,7 @@ def record_caller_auth_event(
         reviewer_id=caller.reviewer_id,
         email=caller.oidc_email,
         display_name=caller.oidc_name,
-        role=caller.role,
+        role=role_summary[:40],
         auth_provider=resolve_auth_provider(caller.caller_id, is_dev_auth=caller.is_dev_auth),
         failure_reason=failure_reason,
         request_id=request_id,

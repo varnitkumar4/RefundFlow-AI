@@ -126,9 +126,12 @@ def _resolve_dev_authenticator_from_env() -> DevTokenAuthenticator | None:
         for tok, info in parsed.items():
             if not isinstance(info, dict):
                 continue
+            raw_roles = info.get("roles")
+            extra_roles = tuple(str(r) for r in raw_roles if r) if isinstance(raw_roles, list) else ()
             token_map[str(tok)] = AuthenticatedCaller(
                 caller_id=str(info["caller_id"]),
                 role=info["role"],
+                roles=extra_roles,
                 customer_id=info.get("customer_id"),
                 reviewer_id=info.get("reviewer_id"),
                 is_dev_auth=True,

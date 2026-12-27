@@ -912,3 +912,186 @@ def test_oidc_jit_demo_mode_concurrency_existing_customer_and_safety_guards(
                 if oid not in created_orders:
                     created_orders.append(oid)
         _cleanup(db, created_customers, created_orders)
+
+
+def test_oidc_multi_role_admin_and_human_reviewer_end_to_end_access_and_allowlists(
+    db, tmp_path, monkeypatch
+):
+    from src.database.models import LoginActivityEvent
+
+    priv1, jwk1 = _gen_rsa_jwk("multi-e2e-key-1")
+    issuer = "https://auth.example.com"
+    audience = "https://api.example.com"
+    persist_dir, col, provider = _setup_indexed_chroma(tmp_path)
+    created_audit_ids: list[int] = []
+
+    class _MultiRoleJWKSHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/.well-known/jwks.json":
+                body = json.dumps({"keys": [jwk1]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    jwks_server = ThreadingHTTPServer(("127.0.0.1", 0), _MultiRoleJWKSHandler)
+    jwks_port = jwks_server.server_address[1]
+    srv_thread = threading.Thread(target=jwks_server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        monkeypatch.setenv("ALLOW_LOCALHOST_HTTP_IN_DEV", "true")
+        monkeypatch.setenv("AUTH_MODE", "oidc")
+        monkeypatch.setenv("OIDC_ALGORITHMS", "RS256")
+        monkeypatch.setenv("OIDC_ISSUER", issuer)
+        monkeypatch.setenv("OIDC_AUDIENCE", audience)
+        monkeypatch.setenv("OIDC_JWKS_URL", f"http://127.0.0.1:{jwks_port}/.well-known/jwks.json")
+        monkeypatch.setenv("OIDC_ROLE_CLAIM", "https://refundflow-ai/roles")
+        monkeypatch.setenv("OIDC_REVIEWER_ID_CLAIM", "https://refundflow-ai/reviewer_id,reviewer_id")
+        monkeypatch.setenv("OIDC_EMAIL_CLAIM", "https://refundflow-ai/email,email")
+        monkeypatch.setenv("OIDC_EMAIL_VERIFIED_CLAIM", "https://refundflow-ai/email_verified,email_verified")
+        monkeypatch.setenv("OIDC_NAME_CLAIM", "https://refundflow-ai/name,name")
+        monkeypatch.setenv(
+            "OIDC_ROLE_MAP_JSON",
+            json.dumps(
+                {
+                    "customer": "customer",
+                    "human_reviewer": "human_reviewer",
+                    "finance_reviewer": "finance_reviewer",
+                    "admin": "admin",
+                }
+            ),
+        )
+        monkeypatch.setenv("VIRA_AUTHORIZED_REVIEWERS", "varnit_rev,rev_only")
+        monkeypatch.setenv("VIRA_AUTHORIZED_FINANCE_REVIEWERS", "fin_alice")
+        monkeypatch.setenv("VIRA_AUTHORIZED_OPS_USERS", "auth0|varnit-multi")
+
+        def _sign(*, sub: str, roles: list[str], extra: dict | None = None) -> str:
+            now = datetime.now(timezone.utc)
+            payload = {
+                "sub": sub,
+                "iss": issuer,
+                "aud": audience,
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+                "https://refundflow-ai/roles": roles,
+                **(extra or {}),
+            }
+            return jwt.encode(payload, priv1, algorithm="RS256", headers={"kid": "multi-e2e-key-1"})
+
+        app = create_app(
+            session_factory=SessionLocal,
+            auth_mode="oidc",
+            persist_directory=persist_dir,
+            collection_name=col,
+            embedding_provider=provider,
+            min_similarity=0.2,
+            auto_index_policies=False,
+            checkpointer_backend="postgres",
+            rate_limit_enabled=False,
+        )
+
+        with TestClient(app) as client:
+            tok_multi = _sign(
+                sub="auth0|varnit-multi",
+                roles=["admin", "human_reviewer"],
+                extra={
+                    "https://refundflow-ai/reviewer_id": "varnit_rev",
+                    "https://refundflow-ai/email": "varnit.multi@example.com",
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "Varnit Multi",
+                },
+            )
+            r_me = client.get(
+                "/api/v1/auth/me",
+                params={"auth_action": "login"},
+                headers={"Authorization": f"Bearer {tok_multi}"},
+            )
+            assert r_me.status_code == 200
+            me = r_me.json()
+            assert me["role"] == "admin"
+            assert me["roles"] == ["admin", "human_reviewer"]
+            assert me["reviewer_id"] == "varnit_rev"
+
+            # Authorized access to BOTH Operations Admin AND Human Reviewer endpoints
+            assert (
+                client.get("/api/v1/ops/summary", headers={"Authorization": f"Bearer {tok_multi}"}).status_code
+                == 200
+            )
+            assert (
+                client.get("/api/v1/reviews", headers={"Authorization": f"Bearer {tok_multi}"}).status_code
+                == 200
+            )
+            r_login_act = client.get(
+                "/api/v1/ops/login-activity",
+                params={"role": "human_reviewer", "email": "varnit.multi"},
+                headers={"Authorization": f"Bearer {tok_multi}"},
+            )
+            assert r_login_act.status_code == 200
+            assert r_login_act.json()["total"] >= 1
+            created_audit_ids.extend(
+                [int(it["event_id"]) for it in r_login_act.json()["items"]]
+            )
+
+            # Denied workspaces remain denied (finance reconciliation & customer portal)
+            assert (
+                client.get(
+                    "/api/v1/reconciliation/cases",
+                    headers={"Authorization": f"Bearer {tok_multi}"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get("/api/v1/orders", headers={"Authorization": f"Bearer {tok_multi}"}).status_code
+                == 403
+            )
+
+            # Admin + human_reviewer NOT on VIRA_AUTHORIZED_OPS_USERS is denied ops (403)
+            tok_not_ops = _sign(
+                sub="auth0|rev-only-user",
+                roles=["admin", "human_reviewer"],
+                extra={"https://refundflow-ai/reviewer_id": "rev_only"},
+            )
+            assert (
+                client.get("/api/v1/ops/summary", headers={"Authorization": f"Bearer {tok_not_ops}"}).status_code
+                == 403
+            )
+            assert (
+                client.get(
+                    "/api/v1/ops/login-activity",
+                    headers={"Authorization": f"Bearer {tok_not_ops}"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get("/api/v1/reviews", headers={"Authorization": f"Bearer {tok_not_ops}"}).status_code
+                == 200
+            )
+
+            # Customer + admin conflict rejected fail-closed (403)
+            tok_cust_admin = _sign(
+                sub="auth0|cust-esc",
+                roles=["customer", "admin"],
+            )
+            assert (
+                client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_cust_admin}"}).status_code
+                == 403
+            )
+    finally:
+        jwks_server.shutdown()
+        jwks_server.server_close()
+        db.expire_all()
+        if created_audit_ids:
+            db.query(LoginActivityEvent).filter(
+                LoginActivityEvent.event_id.in_(created_audit_ids)
+            ).delete(synchronize_session=False)
+        db.query(LoginActivityEvent).filter(
+            LoginActivityEvent.caller_id.in_(("auth0|varnit-multi", "auth0|cust-esc"))
+        ).delete(synchronize_session=False)
+        db.commit()

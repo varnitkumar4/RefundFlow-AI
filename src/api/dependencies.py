@@ -103,7 +103,12 @@ def get_current_caller(
         )
     token = _extract_bearer_token(authorization)
     caller = authenticator.authenticate(token)
-    if caller.role == "customer" and not caller.is_dev_auth and caller.customer_id is None:
+    if (
+        caller.has_role("customer")
+        and len(caller.roles) == 1
+        and not caller.is_dev_auth
+        and caller.customer_id is None
+    ):
         demo_mode_enabled = bool(getattr(request.app.state, "demo_mode", False))
         try:
             customer = get_or_create_customer_by_oidc_sub(
@@ -132,6 +137,7 @@ def get_current_caller(
         return AuthenticatedCaller(
             caller_id=caller.caller_id,
             role="customer",
+            roles=("customer",),
             customer_id=customer.customer_id,
             reviewer_id=None,
             is_dev_auth=False,
@@ -140,7 +146,8 @@ def get_current_caller(
             oidc_name=customer.name,
         )
     if (
-        caller.role == "customer"
+        caller.has_role("customer")
+        and len(caller.roles) == 1
         and caller.customer_id is not None
         and caller.oidc_email is None
         and isinstance(db, Session)
@@ -154,6 +161,7 @@ def get_current_caller(
             return AuthenticatedCaller(
                 caller_id=caller.caller_id,
                 role="customer",
+                roles=("customer",),
                 customer_id=caller.customer_id,
                 reviewer_id=None,
                 is_dev_auth=caller.is_dev_auth,
@@ -167,14 +175,14 @@ def get_current_caller(
 def require_customer_caller(
     caller: AuthenticatedCaller = Depends(get_current_caller),
 ) -> AuthenticatedCaller:
-    """Enforce that the authenticated caller holds a valid customer role and customer_id."""
+    """Enforce exclusive `customer` role and a verified server-side customer_id."""
 
-    if caller.role != "customer" or caller.customer_id is None or caller.customer_id <= 0:
+    if not caller.has_role("customer") or caller.customer_id is None or caller.customer_id <= 0:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Customer authentication is required for this endpoint",
         )
-    if caller.reviewer_id is not None:
+    if len(caller.roles) > 1 or caller.reviewer_id is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Conflicting privilege claims are not permitted for customer role",
@@ -187,12 +195,12 @@ def require_human_reviewer_caller(
 ) -> AuthenticatedCaller:
     """Enforce human_reviewer role and a non-AI, non-queue reviewer identity."""
 
-    if caller.role != "human_reviewer" or not caller.reviewer_id:
+    if not caller.has_role("human_reviewer") or not caller.reviewer_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Human reviewer authentication is required for this endpoint",
         )
-    if caller.customer_id is not None:
+    if caller.has_role("customer") or caller.customer_id is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Conflicting privilege claims are not permitted for human reviewer role",
@@ -217,12 +225,12 @@ def require_finance_reviewer_caller(
 ) -> AuthenticatedCaller:
     """Enforce finance_reviewer role and a non-AI, non-queue finance identity."""
 
-    if caller.role != "finance_reviewer" or not caller.reviewer_id:
+    if not caller.has_role("finance_reviewer") or not caller.reviewer_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Finance reviewer authentication is required for this endpoint",
         )
-    if caller.customer_id is not None:
+    if caller.has_role("customer") or caller.customer_id is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Conflicting privilege claims are not permitted for finance reviewer role",
@@ -261,13 +269,18 @@ def require_ops_caller(
     caller: AuthenticatedCaller = Depends(get_current_caller),
     ops_authorizer: ReviewerAuthorizer | None = Depends(get_ops_authorizer),
 ) -> AuthenticatedCaller:
-    """Enforce explicit `admin` role, non-AI identity, and server-side ops allowlist (fail closed)."""
-    if caller.role != "admin":
+    """Enforce `admin` role, non-AI identity, and server-side ops allowlist (fail closed)."""
+    if not caller.has_role("admin"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Operations administrator authentication is required",
         )
-    if caller.customer_id is not None or caller.reviewer_id is not None:
+    has_reviewer_role = caller.has_role("human_reviewer") or caller.has_role("finance_reviewer")
+    if (
+        caller.has_role("customer")
+        or caller.customer_id is not None
+        or (caller.reviewer_id is not None and not has_reviewer_role)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Conflicting privilege claims are not permitted for operations role",

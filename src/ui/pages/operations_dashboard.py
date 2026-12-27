@@ -6,6 +6,7 @@ from typing import Any
 import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
+from src.ui.auth import get_caller_roles
 from src.ui.components import (
     bump_action_generation,
     finish_ui_action,
@@ -237,7 +238,7 @@ def render_operations_dashboard(
     caller: dict[str, Any],
 ) -> None:
     """Render strictly aggregate operational health, metrics, alerts, and maintenance."""
-    if str(caller.get("role") or "") != "admin":
+    if "admin" not in get_caller_roles(caller):
         st.error("Access denied: authorized admin role required.")
         return
 

@@ -10,7 +10,7 @@ from fastapi import HTTPException, status
 import httpx
 import jwt
 from jwt import ExpiredSignatureError, InvalidTokenError, PyJWK
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.config.settings import (
     ALLOWED_OIDC_ALGORITHMS,
@@ -37,12 +37,29 @@ class AuthenticatedCaller(BaseModel):
 
     caller_id: str
     role: CallerRole
+    roles: tuple[CallerRole, ...] = ()
     customer_id: int | None = None
     reviewer_id: str | None = None
     is_dev_auth: bool = False
     oidc_email: str | None = Field(default=None, repr=False, exclude=True)
     oidc_email_verified: bool | None = Field(default=None, repr=False, exclude=True)
     oidc_name: str | None = Field(default=None, repr=False, exclude=True)
+
+    @model_validator(mode="after")
+    def _sync_roles(self) -> "AuthenticatedCaller":
+        ordered: list[CallerRole] = []
+        for item in self.roles or ():
+            if item not in ordered:
+                ordered.append(item)
+        if self.role not in ordered:
+            ordered.insert(0, self.role)
+        synced = tuple(ordered)
+        if synced != self.roles:
+            object.__setattr__(self, "roles", synced)
+        return self
+
+    def has_role(self, target_role: CallerRole) -> bool:
+        return target_role == self.role or target_role in self.roles
 
 
 @runtime_checkable
@@ -102,6 +119,12 @@ class DevTokenAuthenticator:
 
 CANONICAL_OIDC_ROLES: frozenset[PermittedOIDCRole] = frozenset(
     {"customer", "human_reviewer", "finance_reviewer", "admin"}
+)
+_PRIVILEGED_ROLE_PRIORITY: tuple[PermittedOIDCRole, ...] = (
+    "admin",
+    "finance_reviewer",
+    "human_reviewer",
+    "customer",
 )
 
 
@@ -332,7 +355,7 @@ class OIDCJWTAuthenticator:
         self._clock_skew_seconds = validated_skew
         self._allow_jit_customer_onboarding = bool(allow_jit_customer_onboarding)
 
-    def _resolve_role(self, claims: Mapping[str, Any]) -> PermittedOIDCRole:
+    def _resolve_roles(self, claims: Mapping[str, Any]) -> tuple[PermittedOIDCRole, ...]:
         raw_roles = _extract_claim_path(claims, self._mapping.role_claim)
         if isinstance(raw_roles, str):
             external_roles = [raw_roles.strip()] if raw_roles.strip() else []
@@ -355,12 +378,14 @@ class OIDCJWTAuthenticator:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Token does not grant an authorized role",
             )
-        if len(mapped_roles) > 1:
+        # Never allow customer role to coexist with privileged staff/admin roles.
+        if "customer" in mapped_roles and len(mapped_roles) > 1:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Conflicting role claims are not permitted",
             )
-        return next(iter(mapped_roles))
+        ordered = tuple(r for r in _PRIVILEGED_ROLE_PRIORITY if r in mapped_roles)
+        return ordered
 
     def _extract_verified_profile(
         self, claims: Mapping[str, Any]
@@ -468,7 +493,7 @@ class OIDCJWTAuthenticator:
         clean_email, _, clean_name = self._extract_verified_profile(claims)
         best_role = "unknown"
         try:
-            best_role = self._resolve_role(claims)
+            best_role = ",".join(self._resolve_roles(claims))[:40]
         except HTTPException:
             best_role = "unknown"
         return (
@@ -491,10 +516,11 @@ class OIDCJWTAuthenticator:
                 detail="Invalid authentication credentials",
             )
         caller_id = sub.strip()
-        role = self._resolve_role(claims)
+        roles = self._resolve_roles(claims)
+        primary_role = roles[0]
         clean_email, verified_email_flag, clean_name = self._extract_verified_profile(claims)
 
-        if role == "customer":
+        if roles == ("customer",):
             # Fail closed on mixed privilege claims (customer + reviewer_id).
             if _extract_claim_path(claims, self._mapping.reviewer_id_claim) is not None:
                 raise HTTPException(
@@ -519,6 +545,7 @@ class OIDCJWTAuthenticator:
                 return AuthenticatedCaller(
                     caller_id=caller_id,
                     role="customer",
+                    roles=("customer",),
                     customer_id=parsed_cid,
                     reviewer_id=None,
                     is_dev_auth=False,
@@ -548,6 +575,7 @@ class OIDCJWTAuthenticator:
             return AuthenticatedCaller(
                 caller_id=caller_id,
                 role="customer",
+                roles=("customer",),
                 customer_id=None,
                 reviewer_id=None,
                 is_dev_auth=False,
@@ -556,18 +584,27 @@ class OIDCJWTAuthenticator:
                 oidc_name=clean_name,
             )
 
-        if role == "admin":
-            if (
-                _extract_claim_path(claims, self._mapping.customer_id_claim) is not None
-                or _extract_claim_path(claims, self._mapping.reviewer_id_claim) is not None
-            ):
+        has_admin = "admin" in roles
+        needs_reviewer_id = ("human_reviewer" in roles) or ("finance_reviewer" in roles)
+        has_customer_id = _extract_claim_path(claims, self._mapping.customer_id_claim) is not None
+        raw_rid = _extract_claim_path(claims, self._mapping.reviewer_id_claim)
+
+        if has_admin and has_customer_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Conflicting identity claims are not permitted",
+            )
+
+        if not needs_reviewer_id:
+            if raw_rid is not None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Conflicting identity claims are not permitted",
                 )
             return AuthenticatedCaller(
                 caller_id=caller_id,
-                role="admin",
+                role=primary_role,
+                roles=roles,
                 customer_id=None,
                 reviewer_id=None,
                 is_dev_auth=False,
@@ -576,7 +613,6 @@ class OIDCJWTAuthenticator:
                 oidc_name=clean_name,
             )
 
-        raw_rid = _extract_claim_path(claims, self._mapping.reviewer_id_claim)
         if not isinstance(raw_rid, str) or not raw_rid.strip():
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -592,7 +628,8 @@ class OIDCJWTAuthenticator:
 
         return AuthenticatedCaller(
             caller_id=caller_id,
-            role=role,
+            role=primary_role,
+            roles=roles,
             customer_id=None,
             reviewer_id=normalized_reviewer,
             is_dev_auth=False,

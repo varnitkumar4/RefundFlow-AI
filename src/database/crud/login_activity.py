@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -139,7 +139,14 @@ def _apply_common_filters(
 
     clean_role = _clean_optional_str(role, max_length=40)
     if clean_role is not None:
-        query = query.filter(LoginActivityEvent.role == clean_role)
+        query = query.filter(
+            or_(
+                LoginActivityEvent.role == clean_role,
+                LoginActivityEvent.role.startswith(f"{clean_role},"),
+                LoginActivityEvent.role.endswith(f",{clean_role}"),
+                LoginActivityEvent.role.contains(f",{clean_role},", autoescape=True),
+            )
+        )
 
     clean_event = _clean_optional_str(event_type, max_length=40)
     if clean_event is not None:

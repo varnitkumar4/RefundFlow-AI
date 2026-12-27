@@ -6,13 +6,15 @@ import streamlit.components.v1 as components
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.auth import (
+    PAGE_LABELS,
     ROLE_LABELS,
     SESSION_CALLER_KEY,
     SESSION_COOKIE_CLEAR_KEY,
     SESSION_NOTICE_KEY,
     SESSION_TOKEN_KEY,
     UI_SESSION_COOKIE_NAME,
-    get_allowed_pages_for_role,
+    get_allowed_pages_for_roles,
+    get_caller_roles,
     get_id_token,
     get_session_handle,
     init_auth_state,
@@ -400,8 +402,9 @@ def main() -> None:
                             st.rerun()
         return
 
-    role = str(caller.get("role") or "")
-    allowed_pages = get_allowed_pages_for_role(role)
+    roles = get_caller_roles(caller)
+    role = roles[0] if roles else str(caller.get("role") or "")
+    allowed_pages = get_allowed_pages_for_roles(roles)
 
     login_toast = st.session_state.pop("_vira_login_toast", None)
     if login_toast:
@@ -419,7 +422,7 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
-    if role != "customer":
+    if "customer" not in roles:
         render_backend_health_banner(base_client)
     st.sidebar.divider()
 
@@ -428,7 +431,10 @@ def main() -> None:
         unsafe_allow_html=True,
     )
     st.sidebar.markdown(f"**Caller:** `{caller.get('caller_id')}`")
-    st.sidebar.markdown(f"**Verified Role:** `{role}`")
+    if len(roles) > 1:
+        st.sidebar.markdown(f"**Verified Roles:** `{', '.join(roles)}`")
+    else:
+        st.sidebar.markdown(f"**Verified Role:** `{role}`")
     if caller.get("is_dev_auth"):
         st.sidebar.markdown(
             '<span class="vira-pill vira-pill-warning">Auth Mode · Dev Token</span>',
@@ -477,7 +483,7 @@ def main() -> None:
     page_key = st.sidebar.radio(
         "Workspace",
         options=list(allowed_pages),
-        format_func=lambda k: ROLE_LABELS.get(role, k),
+        format_func=lambda k: PAGE_LABELS.get(k, ROLE_LABELS.get(role, k)),
     )
 
     if st.sidebar.button(

@@ -685,3 +685,131 @@ def test_oidc_jit_claim_extraction_auth0_dotless_namespace_and_fail_closed_check
         with pytest.raises(HTTPException) as exc:
             auth.authenticate(bad_tok)
         assert exc.value.status_code == 403
+
+
+def test_oidc_multi_role_privileged_accounts_and_strict_customer_separation():
+    priv1, jwk1 = _generate_rsa_jwk("multi-role-k1")
+    provider = JWKSProvider(jwks_fetcher=lambda: {"keys": [jwk1]}, cache_ttl_seconds=300)
+    mapping = OIDCClaimsMapping(
+        role_claim="https://refundflow-ai/roles",
+        customer_id_claim="customer_id",
+        reviewer_id_claim="https://refundflow-ai/reviewer_id,reviewer_id",
+        email_claim="https://refundflow-ai/email,email",
+        email_verified_claim="https://refundflow-ai/email_verified,email_verified",
+        name_claim="https://refundflow-ai/name,name",
+        role_map={
+            "customer": "customer",
+            "human_reviewer": "human_reviewer",
+            "finance_reviewer": "finance_reviewer",
+            "admin": "admin",
+        },
+    )
+    auth = OIDCJWTAuthenticator(
+        issuer="https://tenant.auth0.com/",
+        audience="https://api.refundflow-ai",
+        jwks_provider=provider,
+        allowed_algorithms=("RS256",),
+        claims_mapping=mapping,
+        allow_jit_customer_onboarding=True,
+    )
+    now = datetime.now(timezone.utc)
+
+    def _sign(claims: dict) -> str:
+        payload = {
+            "sub": "auth0|staff-1",
+            "iss": "https://tenant.auth0.com/",
+            "aud": "https://api.refundflow-ai",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=10)).timestamp()),
+            **claims,
+        }
+        return jwt.encode(payload, priv1, algorithm="RS256", headers={"kid": "multi-role-k1"})
+
+    # 1. Valid multi-role admin + human_reviewer (regardless of claim array ordering)
+    for role_order in (["admin", "human_reviewer"], ["human_reviewer", "admin"]):
+        caller = auth.authenticate(
+            _sign(
+                {
+                    "https://refundflow-ai/roles": role_order,
+                    "https://refundflow-ai/reviewer_id": "varnit_reviewer",
+                    "https://refundflow-ai/email": "Varnit@Example.com",
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "Varnit Admin",
+                }
+            )
+        )
+        assert caller.role == "admin"
+        assert caller.roles == ("admin", "human_reviewer")
+        assert caller.has_role("admin") is True
+        assert caller.has_role("human_reviewer") is True
+        assert caller.has_role("finance_reviewer") is False
+        assert caller.has_role("customer") is False
+        assert caller.reviewer_id == "varnit_reviewer"
+        assert caller.customer_id is None
+        assert caller.oidc_email == "varnit@example.com"
+
+    # 2. Valid multi-role admin + finance_reviewer and reviewer + finance
+    fin_admin = auth.authenticate(
+        _sign(
+            {
+                "https://refundflow-ai/roles": ["finance_reviewer", "admin"],
+                "https://refundflow-ai/reviewer_id": "fin_varnit",
+            }
+        )
+    )
+    assert fin_admin.roles == ("admin", "finance_reviewer")
+    assert fin_admin.reviewer_id == "fin_varnit"
+
+    # 3. Single roles remain intact
+    cust = auth.authenticate(
+        _sign(
+            {
+                "sub": "auth0|pub-cust",
+                "https://refundflow-ai/roles": ["customer"],
+                "https://refundflow-ai/email": "pub@example.com",
+                "https://refundflow-ai/email_verified": True,
+            }
+        )
+    )
+    assert cust.role == "customer"
+    assert cust.roles == ("customer",)
+    assert cust.reviewer_id is None
+
+    # 4. Customer cannot coexist with any privileged role
+    for mixed_roles in (
+        ["customer", "admin"],
+        ["customer", "human_reviewer"],
+        ["customer", "finance_reviewer"],
+        ["customer", "admin", "human_reviewer"],
+    ):
+        with pytest.raises(HTTPException) as exc_mix:
+            auth.authenticate(
+                _sign(
+                    {
+                        "https://refundflow-ai/roles": mixed_roles,
+                        "https://refundflow-ai/reviewer_id": "varnit_reviewer",
+                    }
+                )
+            )
+        assert exc_mix.value.status_code == 403
+
+    # 5. Missing reviewer_id, AI reviewer_id, or customer_id alongside admin+human_reviewer fails closed
+    for invalid_claims in (
+        {"https://refundflow-ai/roles": ["admin", "human_reviewer"]},
+        {
+            "https://refundflow-ai/roles": ["admin", "human_reviewer"],
+            "https://refundflow-ai/reviewer_id": "ai_auto_reviewer",
+        },
+        {
+            "https://refundflow-ai/roles": ["admin", "human_reviewer"],
+            "https://refundflow-ai/reviewer_id": "varnit_reviewer",
+            "customer_id": 15,
+        },
+        {
+            "https://refundflow-ai/roles": ["admin"],
+            "https://refundflow-ai/reviewer_id": "varnit_reviewer",
+        },
+    ):
+        with pytest.raises(HTTPException) as exc_inv:
+            auth.authenticate(_sign(invalid_claims))
+        assert exc_inv.value.status_code == 403

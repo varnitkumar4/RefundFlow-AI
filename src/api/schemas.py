@@ -24,9 +24,23 @@ class CallerIdentityResponse(BaseModel):
 
     caller_id: str
     role: Literal["customer", "human_reviewer", "finance_reviewer", "admin"]
+    roles: list[Literal["customer", "human_reviewer", "finance_reviewer", "admin"]] = Field(
+        default_factory=list
+    )
     customer_id: int | None = None
     reviewer_id: str | None = None
     is_dev_auth: bool = False
+
+    @model_validator(mode="after")
+    def _sync_roles(self) -> "CallerIdentityResponse":
+        ordered: list[Literal["customer", "human_reviewer", "finance_reviewer", "admin"]] = []
+        for item in self.roles or []:
+            if item not in ordered:
+                ordered.append(item)
+        if self.role not in ordered:
+            ordered.insert(0, self.role)
+        self.roles = ordered
+        return self
 
 
 class HealthResponse(BaseModel):

@@ -12,7 +12,7 @@ This document summarizes the security boundaries enforced across VIRA AI. Never 
   - Strictly enforces HTTPS on `OIDC_JWKS_URL` and `OIDC_ISSUER` when `APP_ENV=production` (`allow_localhost_http=True` only in explicit dev/test modes).
   - Restricts `OIDC_ALGORITHMS` to asymmetric algorithms (`RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `PS256`, `PS384`, `PS512`, `EdDSA`); `none` and `HS*` symmetric algorithms are rejected upfront (`401`).
   - Validates `iss`, `aud`, `exp`, `nbf`, and `sub` claims with bounded clock skew (`OIDC_CLOCK_SKEW_SECONDS <= 300`).
-  - Rejects conflicting roles or mixed privilege claims (`customer_id` combined with `reviewer_id`, or `admin` carrying customer/reviewer claims) with HTTP `403`.
+  - Supports multiple explicitly mapped **privileged** roles on one account (`admin`, `human_reviewer`, `finance_reviewer`) with deterministic priority and per-endpoint guards, while strictly rejecting `customer` combined with any privileged role or mixed privilege claims (`customer_id` combined with `reviewer_id`, or `admin`-only tokens carrying `customer_id`/`reviewer_id`) with HTTP `403`.
 - **Dev Token Prohibition:** `DevTokenAuthenticator` (`VIRA_DEV_TOKENS_JSON`) is rejected at startup whenever `APP_ENV=production` or `AUTH_MODE=oidc`.
 
 ---
@@ -22,9 +22,9 @@ This document summarizes the security boundaries enforced across VIRA AI. Never 
 | Role | Permitted Scope | Additional Server-Side Enforcement |
 | :--- | :--- | :--- |
 | `customer` | Submit refunds for own orders, check own status/detail, upload evidence | Ownership checks reject cross-customer `order_id`/`refund_id` (`403`) |
-| `human_reviewer` | View review queue, claim approvals, submit `approved`/`rejected`/`need_evidence` | Must be in `VIRA_AUTHORIZED_REVIEWERS`; non-AI identity (`_validate_human_reviewer_identity`); must claim before deciding (`409`) |
-| `finance_reviewer` | View reconciliation cases, assign, add notes, record verified outcomes, escalate, resolve | Must be in `VIRA_AUTHORIZED_FINANCE_REVIEWERS`; non-AI identity; cannot approve Stage 5 human review |
-| `admin` | Aggregate ops metrics/alerts & maintenance (`GET /api/v1/ops/*`, `POST /api/v1/ops/*`, `GET /metrics`) | Must be in `VIRA_AUTHORIZED_OPS_USERS`; **zero** access to customer/review/finance endpoints (`403`) |
+| `human_reviewer` | View review queue, claim approvals, submit `approved`/`rejected`/`need_evidence` | Must be in `VIRA_AUTHORIZED_REVIEWERS`; requires verified non-AI `reviewer_id` (even when paired with `admin`); must claim before deciding (`409`) |
+| `finance_reviewer` | View reconciliation cases, assign, add notes, record verified outcomes, escalate, resolve | Must be in `VIRA_AUTHORIZED_FINANCE_REVIEWERS`; requires verified non-AI `reviewer_id`; cannot approve Stage 5 human review |
+| `admin` | Aggregate ops metrics/alerts, login activity audit & maintenance (`GET /api/v1/ops/*`, `POST /api/v1/ops/*`, `GET /metrics`) | Must be in `VIRA_AUTHORIZED_OPS_USERS`; **zero** access to customer endpoints (`403`); review/finance access granted only when token also explicitly holds those roles with a valid `reviewer_id` |
 
 ---
 

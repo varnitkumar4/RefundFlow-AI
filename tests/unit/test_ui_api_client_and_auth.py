@@ -15,8 +15,10 @@ from src.api.dependencies import AuthenticatedCaller, DevTokenAuthenticator
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.auth import (
     get_allowed_pages_for_role,
+    get_allowed_pages_for_roles,
     get_auth_token,
     get_authenticated_caller,
+    get_caller_roles,
     has_page_access,
     init_auth_state,
     login_with_token,
@@ -163,6 +165,13 @@ def test_auth_me_endpoint_role_navigation_and_logout():
             "t-rev": AuthenticatedCaller(caller_id="rev-1", role="human_reviewer", reviewer_id="alice_reviewer", is_dev_auth=True),
             "t-fin": AuthenticatedCaller(caller_id="fin-1", role="finance_reviewer", reviewer_id="fin_alice", is_dev_auth=True),
             "t-adm": AuthenticatedCaller(caller_id="adm-1", role="admin", is_dev_auth=True),
+            "t-adm-rev": AuthenticatedCaller(
+                caller_id="adm-rev-1",
+                role="admin",
+                roles=("admin", "human_reviewer"),
+                reviewer_id="alice_reviewer",
+                is_dev_auth=True,
+            ),
         }
     )
     app = create_app(
@@ -233,6 +242,17 @@ def test_auth_me_endpoint_role_navigation_and_logout():
         assert has_page_access(ident_a["role"], "customer_portal") is False
         assert has_page_access(ident_a["role"], "reviewer_dashboard") is False
         assert has_page_access(ident_a["role"], "reconciliation_dashboard") is False
+
+        # Multi-role admin + human_reviewer gets both workspaces with distinct labels, never customer/finance
+        ident_ar = login_with_token(api_client=ui_client, token="t-adm-rev", session_state=state)
+        caller_roles = get_caller_roles(ident_ar)
+        assert caller_roles == ("admin", "human_reviewer")
+        allowed_multi = get_allowed_pages_for_roles(caller_roles)
+        assert allowed_multi == ("operations_dashboard", "reviewer_dashboard")
+        assert has_page_access(caller_roles, "operations_dashboard") is True
+        assert has_page_access(caller_roles, "reviewer_dashboard") is True
+        assert has_page_access(caller_roles, "reconciliation_dashboard") is False
+        assert has_page_access(caller_roles, "customer_portal") is False
 
         # Unknown/unmapped UI role fails closed
         unmapped_client = _mock_client(

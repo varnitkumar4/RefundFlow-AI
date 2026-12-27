@@ -72,7 +72,13 @@ def _authorize_metrics_access(
             detail="Metrics authentication required",
         )
     caller = authenticator.authenticate(bearer)
-    if caller.role != "admin" or ops_authorizer is None or not ops_authorizer(caller.caller_id):
+    if (
+        not caller.has_role("admin")
+        or caller.has_role("customer")
+        or caller.customer_id is not None
+        or ops_authorizer is None
+        or not ops_authorizer(caller.caller_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Authorized operations role required for /metrics",
