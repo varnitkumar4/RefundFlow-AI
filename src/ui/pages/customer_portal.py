@@ -8,12 +8,17 @@ import streamlit as st
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.auth import SESSION_RECENT_REFUNDS_KEY
 from src.ui.components import (
+    bump_action_generation,
+    finish_ui_action,
     format_status_badge,
+    get_action_key,
+    is_action_busy,
     render_api_error,
     render_key_value_grid,
     render_page_banner,
     render_status_pill,
     render_step_progress,
+    try_begin_action,
 )
 from src.ui.config import UIConfig
 
@@ -359,11 +364,14 @@ def render_customer_portal(
             st.subheader("Request a Refund")
             orders_load_error: ViraAPIError | None = None
             orders_list: list[dict[str, Any]] = []
-            try:
-                orders_payload = client.list_customer_orders()
-                orders_list = list(orders_payload.get("orders") or [])
-            except ViraAPIError as exc:
-                orders_load_error = exc
+            with st.spinner("Loading your orders..."):
+                try:
+                    orders_payload = client.list_customer_orders()
+                    orders_list = list(orders_payload.get("orders") or [])
+                except ViraAPIError as exc:
+                    if exc.is_unauthorized:
+                        raise
+                    orders_load_error = exc
 
             submitted = False
             order_id = 0
@@ -493,6 +501,7 @@ def render_customer_portal(
                     selected_order_id = int(selected_order["order_id"])
                     selected_txn_id = int(selected_payment["transaction_id"])
                     default_amt_str = str(selected_payment.get("payment_amount") or "25.00")
+                    submit_action_key = "cust_submit_refund"
 
                     with st.form("customer_refund_submit_form"):
                         col1, col2, col3 = st.columns(3)
@@ -544,8 +553,13 @@ def render_customer_portal(
                             max_chars=128,
                             key=f"cust_idem_key_{idem_nonce}",
                         )
-                        submitted = st.form_submit_button(
-                            "Submit Refund Request", type="primary", use_container_width=True
+                        submit_slot = st.empty()
+                        submitted = submit_slot.form_submit_button(
+                            "Submit Refund Request",
+                            type="primary",
+                            use_container_width=True,
+                            key=get_action_key(submit_action_key),
+                            disabled=is_action_busy(submit_action_key),
                         )
 
         if submitted:
@@ -562,18 +576,49 @@ def render_customer_portal(
             except ValueError as val_err:
                 st.warning(str(val_err))
             else:
-                with st.spinner("Submitting refund request..."):
-                    try:
-                        res = client.submit_refund(payload)
-                    except ViraAPIError as exc:
-                        if exc.is_conflict:
-                            st.warning(f"Duplicate / Conflict ({exc.error_code}): {exc.message}")
+                if not try_begin_action(submit_action_key):
+                    st.warning("Refund submission is already in progress. Please wait.")
+                else:
+                    next_gen = bump_action_generation(submit_action_key)
+                    submit_slot.form_submit_button(
+                        "Submit Refund Request",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"{submit_action_key}_busy_{next_gen}",
+                        disabled=True,
+                    )
+                    res: dict[str, Any] | None = None
+                    api_exc: ViraAPIError | None = None
+                    with st.spinner("Submitting refund request and running review workflow..."):
+                        try:
+                            res = client.submit_refund(payload)
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            api_exc = exc
+                        finally:
+                            finish_ui_action(submit_action_key)
+                            submit_slot.form_submit_button(
+                                "Submit Refund Request",
+                                type="primary",
+                                use_container_width=True,
+                                key=get_action_key(submit_action_key),
+                                disabled=False,
+                            )
+
+                    if api_exc is not None:
+                        if api_exc.is_conflict:
+                            st.warning(
+                                f"Duplicate / Conflict ({api_exc.error_code}): {api_exc.message}"
+                            )
                         else:
-                            render_api_error(exc)
-                    else:
+                            render_api_error(api_exc)
+                    elif res is not None:
                         rid = res.get("refund_id")
                         if rid is not None:
-                            recent = list(st.session_state.get(SESSION_RECENT_REFUNDS_KEY) or [])
+                            recent = list(
+                                st.session_state.get(SESSION_RECENT_REFUNDS_KEY) or []
+                            )
                             if rid not in recent:
                                 recent.insert(0, rid)
                             st.session_state[SESSION_RECENT_REFUNDS_KEY] = recent[:10]
@@ -627,14 +672,47 @@ def render_customer_portal(
             if recent_ids:
                 st.caption(f"Recent IDs: {', '.join(str(x) for x in recent_ids[:5])}")
 
-        if st.button("Load Refund Status & Details", key="cust_load_status_btn", type="primary"):
-            with st.spinner("Fetching refund status..."):
-                try:
-                    status_data = client.get_refund_status(int(lookup_refund_id))
-                    detail_data = client.get_refund_detail(int(lookup_refund_id))
-                except ViraAPIError as exc:
-                    render_api_error(exc)
-                else:
+        status_action_key = "cust_load_status"
+        status_btn_slot = st.empty()
+        if status_btn_slot.button(
+            "Load Refund Status & Details",
+            key=get_action_key(status_action_key),
+            type="primary",
+            disabled=is_action_busy(status_action_key),
+        ):
+            if not try_begin_action(status_action_key):
+                st.warning("Already loading refund status. Please wait.")
+            else:
+                next_gen = bump_action_generation(status_action_key)
+                status_btn_slot.button(
+                    "Load Refund Status & Details",
+                    key=f"{status_action_key}_busy_{next_gen}",
+                    type="primary",
+                    disabled=True,
+                )
+                status_data: dict[str, Any] | None = None
+                detail_data: dict[str, Any] | None = None
+                status_exc: ViraAPIError | None = None
+                with st.spinner("Fetching refund status & details..."):
+                    try:
+                        status_data = client.get_refund_status(int(lookup_refund_id))
+                        detail_data = client.get_refund_detail(int(lookup_refund_id))
+                    except ViraAPIError as exc:
+                        if exc.is_unauthorized:
+                            raise
+                        status_exc = exc
+                    finally:
+                        finish_ui_action(status_action_key)
+                        status_btn_slot.button(
+                            "Load Refund Status & Details",
+                            key=get_action_key(status_action_key),
+                            type="primary",
+                            disabled=False,
+                        )
+
+                if status_exc is not None:
+                    render_api_error(status_exc)
+                elif status_data is not None and detail_data is not None:
                     level, banner_msg = build_customer_status_banner(
                         refund_status=status_data.get("refund_status"),
                         workflow_status=status_data.get("workflow_status"),
@@ -701,6 +779,7 @@ def render_customer_portal(
             "Uploading evidence files attaches structured metadata to your request for human review. "
             "Files are **not** marked as verified solely by uploading (`image_contents_verified=False`)."
         )
+        ev_action_key = "cust_submit_evidence"
         with st.form("customer_evidence_form"):
             ev_refund_id = st.number_input(
                 "Refund ID (must be awaiting_evidence)",
@@ -724,8 +803,13 @@ def render_customer_portal(
 
             delivery_notes = st.text_input("Packaging / Delivery Notes (Optional)")
             ev_customer_message = st.text_area("Message to Reviewer (Optional)")
-            submit_ev = st.form_submit_button(
-                "Submit Evidence", type="primary", use_container_width=True
+            ev_submit_slot = st.empty()
+            submit_ev = ev_submit_slot.form_submit_button(
+                "Submit Evidence",
+                type="primary",
+                use_container_width=True,
+                key=get_action_key(ev_action_key),
+                disabled=is_action_busy(ev_action_key),
             )
 
         if submit_ev:
@@ -750,17 +834,44 @@ def render_customer_portal(
                 except ValueError as val_err:
                     st.warning(str(val_err))
                 else:
-                    with st.spinner("Submitting evidence..."):
-                        try:
-                            res = client.submit_evidence(int(ev_refund_id), ev_payload)
-                        except ViraAPIError as exc:
-                            render_api_error(exc)
-                        else:
+                    if not try_begin_action(ev_action_key):
+                        st.warning("Evidence submission is already in progress. Please wait.")
+                    else:
+                        next_gen = bump_action_generation(ev_action_key)
+                        ev_submit_slot.form_submit_button(
+                            "Submit Evidence",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"{ev_action_key}_busy_{next_gen}",
+                            disabled=True,
+                        )
+                        ev_res: dict[str, Any] | None = None
+                        ev_exc: ViraAPIError | None = None
+                        with st.spinner("Submitting evidence for human review..."):
+                            try:
+                                ev_res = client.submit_evidence(int(ev_refund_id), ev_payload)
+                            except ViraAPIError as exc:
+                                if exc.is_unauthorized:
+                                    raise
+                                ev_exc = exc
+                            finally:
+                                finish_ui_action(ev_action_key)
+                                ev_submit_slot.form_submit_button(
+                                    "Submit Evidence",
+                                    type="primary",
+                                    use_container_width=True,
+                                    key=get_action_key(ev_action_key),
+                                    disabled=False,
+                                )
+
+                        if ev_exc is not None:
+                            render_api_error(ev_exc)
+                        elif ev_res is not None:
                             st.success("Evidence submitted successfully for human review.")
                             render_key_value_grid(
                                 [
-                                    ("Refund ID", res.get("refund_id")),
-                                    ("Workflow Status", res.get("workflow_status")),
-                                    ("image_contents_verified", res.get("image_contents_verified")),
+                                    ("Refund ID", ev_res.get("refund_id")),
+                                    ("Workflow Status", ev_res.get("workflow_status")),
+                                    ("image_contents_verified", ev_res.get("image_contents_verified")),
                                 ]
                             )

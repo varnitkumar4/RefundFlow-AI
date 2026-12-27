@@ -370,3 +370,541 @@ def test_oidc_callback_error_and_stage_logging_never_leak_secrets(caplog, monkey
         pending.nonce,
     ):
         assert sensitive not in caplog.text
+
+
+def test_oidc_refresh_token_session_persistence_expiry_and_logout(caplog, monkeypatch):
+    import logging
+    import jwt as pyjwt
+
+    from src.ui import auth as ui_auth
+    from src.ui.config import UIConfig
+    from src.ui.oidc import PKCETransactionStore
+
+    now_box = [1_700_000_000.0]
+    now_fn = lambda: now_box[0]
+
+    store = ui_auth.UISessionStore(now_fn=now_fn, secret_key=b"test-signing-key-material")
+    pkce_store = PKCETransactionStore(ttl_seconds=300.0)
+    pending = pkce_store.create(redirect_uri="https://ui.example.onrender.com")
+
+    refresh_calls: list[dict[str, str]] = []
+    auth_me_tokens: list[str] = []
+    monkeypatch.delenv("OIDC_CLIENT_SECRET", raising=False)
+
+    def oidc_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/openid-configuration"):
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://tenant.auth0.com",
+                    "authorization_endpoint": "https://tenant.auth0.com/authorize",
+                    "token_endpoint": "https://tenant.auth0.com/oauth/token",
+                },
+            )
+        if request.url.path.endswith("/oauth/token"):
+            body = request.content.decode("utf-8")
+            from urllib.parse import parse_qs
+
+            parsed = {k: v[0] for k, v in parse_qs(body).items()}
+            if parsed.get("grant_type") == "authorization_code":
+                id_tok = pyjwt.encode({"nonce": pending.nonce, "sub": "auth0|user1"}, "unused-test-hmac-key-at-least-32-bytes!", algorithm="HS256")
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ACCESS_TOKEN_1",
+                        "refresh_token": "REFRESH_TOKEN_1",
+                        "id_token": id_tok,
+                        "expires_in": 300,
+                        "token_type": "Bearer",
+                    },
+                )
+            if parsed.get("grant_type") == "refresh_token":
+                refresh_calls.append(parsed)
+                if parsed.get("refresh_token") == "REFRESH_TOKEN_1":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "access_token": "ACCESS_TOKEN_2",
+                            "refresh_token": "REFRESH_TOKEN_2",
+                            "expires_in": 600,
+                            "token_type": "Bearer",
+                        },
+                    )
+                return httpx.Response(400, json={"error": "invalid_grant"})
+        return httpx.Response(404)
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/me":
+            hdr = request.headers.get("Authorization", "")
+            tok = hdr.removeprefix("Bearer ").strip()
+            auth_me_tokens.append(tok)
+            if tok in {"ACCESS_TOKEN_1", "ACCESS_TOKEN_2"}:
+                return httpx.Response(
+                    200,
+                    json={
+                        "caller_id": "auth0|user1",
+                        "role": "human_reviewer",
+                        "reviewer_id": "rev_alice",
+                        "is_dev_auth": False,
+                    },
+                )
+            return httpx.Response(401, json={"error_code": "HTTP_401", "message": "Expired"})
+        return httpx.Response(404)
+
+    cfg = UIConfig(
+        api_base_url="https://api.example.onrender.com",
+        auth_mode="oidc",
+        oidc_client_id="client-persist-1",
+        oidc_issuer="https://tenant.auth0.com",
+        oidc_redirect_uri="https://ui.example.onrender.com",
+        oidc_scopes="openid profile email offline_access",
+        session_ttl_seconds=3600,
+        token_refresh_leeway_seconds=60,
+    )
+    api_client = _mock_client(api_handler, token=None)
+
+    # 1. Initial login captures access_token + refresh_token server-side; cookie handle is opaque
+    state_tab1: dict = {}
+    ui_auth.init_auth_state(state_tab1)
+    ident = ui_auth.login_with_oidc_code(
+        api_client=api_client,
+        code="AUTH_CODE_1",
+        state=pending.state,
+        config=cfg,
+        session_state=state_tab1,
+        pkce_store=pkce_store,
+        session_store=store,
+        transport=httpx.MockTransport(oidc_transport),
+        now_fn=now_fn,
+    )
+    assert ident["role"] == "human_reviewer"
+    cookie_handle = ui_auth.get_session_handle(state_tab1)
+    assert cookie_handle is not None and "." in cookie_handle
+    for raw_tok in ("ACCESS_TOKEN_1", "REFRESH_TOKEN_1", "auth0|user1"):
+        assert raw_tok not in cookie_handle
+
+    # 2. Tampered cookie handle fails closed and never hydrates session_state
+    tampered_state: dict = {}
+    ui_auth.init_auth_state(tampered_state)
+    tampered_handle = cookie_handle[:-4] + ("0000" if not cookie_handle.endswith("0000") else "1111")
+    assert (
+        ui_auth.restore_session_from_cookie(
+            api_client=api_client,
+            cookie_handle=tampered_handle,
+            config=cfg,
+            session_state=tampered_state,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+        is False
+    )
+    assert ui_auth.get_authenticated_caller(tampered_state, now_fn=now_fn) is None
+
+    # 3. Normal page refresh with fresh session_state restores caller + RBAC cleanly
+    now_box[0] += 60.0
+    refreshed_state: dict = {}
+    ui_auth.init_auth_state(refreshed_state)
+    assert (
+        ui_auth.restore_session_from_cookie(
+            api_client=api_client,
+            cookie_handle=cookie_handle,
+            config=cfg,
+            session_state=refreshed_state,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+        is True
+    )
+    assert ui_auth.get_authenticated_caller(refreshed_state, now_fn=now_fn)["role"] == "human_reviewer"
+    assert ui_auth.get_auth_token(refreshed_state) == "ACCESS_TOKEN_1"
+
+    # 4. Page refresh after access_token expiry silently exchanges refresh_token & rotates it
+    now_box[0] += 250.0
+    expired_refresh_state: dict = {}
+    ui_auth.init_auth_state(expired_refresh_state)
+    assert (
+        ui_auth.restore_session_from_cookie(
+            api_client=api_client,
+            cookie_handle=cookie_handle,
+            config=cfg,
+            session_state=expired_refresh_state,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+        is True
+    )
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["refresh_token"] == "REFRESH_TOKEN_1"
+    assert ui_auth.get_auth_token(expired_refresh_state) == "ACCESS_TOKEN_2"
+    assert store.get_session(cookie_handle).refresh_token == "REFRESH_TOKEN_2"
+
+    # 5. Logout revokes server-side session so replaying cookie handle after logout fails closed
+    ui_auth.logout(expired_refresh_state, session_store=store)
+    assert expired_refresh_state[ui_auth.SESSION_COOKIE_CLEAR_KEY] is True
+    replay_state: dict = {}
+    ui_auth.init_auth_state(replay_state)
+    assert (
+        ui_auth.restore_session_from_cookie(
+            api_client=api_client,
+            cookie_handle=cookie_handle,
+            config=cfg,
+            session_state=replay_state,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+        is False
+    )
+    assert ui_auth.get_authenticated_caller(replay_state, now_fn=now_fn) is None
+
+    # 6. Unrefreshable expired session clears state gracefully with notice and zero token leaks
+    short_state: dict = {}
+    ui_auth.init_auth_state(short_state)
+    ui_auth.login_with_token(
+        api_client=api_client,
+        token="ACCESS_TOKEN_2",
+        session_state=short_state,
+        expires_in=10,
+        session_store=store,
+        now_fn=now_fn,
+    )
+    now_box[0] += 20.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert (
+            ui_auth.ensure_active_session(
+                api_client=api_client,
+                config=cfg,
+                session_state=short_state,
+                session_store=store,
+                transport=httpx.MockTransport(oidc_transport),
+                now_fn=now_fn,
+            )
+            is False
+        )
+    assert ui_auth.get_authenticated_caller(short_state, now_fn=now_fn) is None
+    assert ui_auth.SESSION_NOTICE_KEY in short_state
+    for tok in ("ACCESS_TOKEN_1", "ACCESS_TOKEN_2", "REFRESH_TOKEN_1", "REFRESH_TOKEN_2"):
+        assert tok not in caplog.text
+
+
+def _build_oidc_test_harness(monkeypatch, *, refresh_delay_s: float = 0.0, rotate_refresh: bool = True):
+    import threading
+    from urllib.parse import parse_qs
+
+    import jwt as pyjwt
+
+    from src.ui import auth as ui_auth
+    from src.ui.config import UIConfig
+    from src.ui.oidc import PKCETransactionStore
+
+    now_box = [1_700_000_000.0]
+    now_fn = lambda: now_box[0]
+    monkeypatch.delenv("OIDC_CLIENT_SECRET", raising=False)
+
+    store = ui_auth.UISessionStore(now_fn=now_fn, secret_key=b"test-signing-key-material-32bytes")
+    pkce_store = PKCETransactionStore(ttl_seconds=300.0)
+    pending = pkce_store.create(redirect_uri="https://ui.example.onrender.com")
+
+    state = {
+        "refresh_calls": [],
+        "used_refresh_tokens": set(),
+        "fail_refresh": False,
+        "me_status": 200,
+        "me_role": "customer",
+        "lock": threading.Lock(),
+    }
+
+    def oidc_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/openid-configuration"):
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://tenant.auth0.com",
+                    "authorization_endpoint": "https://tenant.auth0.com/authorize",
+                    "token_endpoint": "https://tenant.auth0.com/oauth/token",
+                },
+            )
+        if request.url.path.endswith("/oauth/token"):
+            parsed = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            if parsed.get("grant_type") == "authorization_code":
+                id_tok = pyjwt.encode(
+                    {"nonce": pending.nonce, "sub": "auth0|cust1"},
+                    "unused-test-hmac-key-at-least-32-bytes!",
+                    algorithm="HS256",
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ACCESS_1",
+                        "refresh_token": "REFRESH_1",
+                        "id_token": id_tok,
+                        "expires_in": 300,
+                        "token_type": "Bearer",
+                    },
+                )
+            if parsed.get("grant_type") == "refresh_token":
+                if refresh_delay_s > 0:
+                    import time
+
+                    time.sleep(refresh_delay_s)
+                with state["lock"]:
+                    rt = parsed.get("refresh_token", "")
+                    state["refresh_calls"].append(rt)
+                    if state["fail_refresh"] or rt in state["used_refresh_tokens"] or rt != "REFRESH_1":
+                        return httpx.Response(400, json={"error": "invalid_grant"})
+                    state["used_refresh_tokens"].add(rt)
+                    next_rt = "REFRESH_2" if rotate_refresh else "REFRESH_1"
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ACCESS_2",
+                        "refresh_token": next_rt,
+                        "expires_in": 600,
+                        "token_type": "Bearer",
+                    },
+                )
+        return httpx.Response(404)
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/me":
+            tok = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            if state["me_status"] != 200 and tok == "ACCESS_2":
+                return httpx.Response(
+                    state["me_status"],
+                    json={"error_code": f"HTTP_{state['me_status']}", "message": "Denied"},
+                )
+            if tok in {"ACCESS_1", "ACCESS_2"}:
+                return httpx.Response(
+                    200,
+                    json={
+                        "caller_id": "auth0|cust1",
+                        "customer_id": 7,
+                        "role": state["me_role"],
+                        "is_dev_auth": False,
+                    },
+                )
+            return httpx.Response(401, json={"error_code": "HTTP_401", "message": "Expired"})
+        return httpx.Response(404)
+
+    cfg = UIConfig(
+        api_base_url="https://api.example.onrender.com",
+        auth_mode="oidc",
+        oidc_client_id="client-harness-1",
+        oidc_issuer="https://tenant.auth0.com",
+        oidc_redirect_uri="https://ui.example.onrender.com",
+        oidc_scopes="openid profile email offline_access",
+        session_ttl_seconds=3600,
+        token_refresh_leeway_seconds=60,
+    )
+    api_client = _mock_client(api_handler, token=None)
+    return now_box, now_fn, store, pkce_store, pending, state, oidc_transport, cfg, api_client
+
+
+def test_resolve_authenticated_session_refreshes_expired_access_token_before_cleanup(monkeypatch):
+    from src.ui import auth as ui_auth
+
+    now_box, now_fn, store, pkce_store, pending, harness_state, oidc_transport, cfg, api_client = (
+        _build_oidc_test_harness(monkeypatch)
+    )
+    session_state: dict = {}
+    ui_auth.init_auth_state(session_state)
+    ui_auth.login_with_oidc_code(
+        api_client=api_client,
+        config=cfg,
+        code="auth-code-expired-test",
+        state=pending.state,
+        session_state=session_state,
+        pkce_store=pkce_store,
+        session_store=store,
+        transport=httpx.MockTransport(oidc_transport),
+        now_fn=now_fn,
+    )
+    cookie_handle = ui_auth.get_session_handle(session_state)
+    assert cookie_handle
+
+    # Advance strictly past access_expires_at (expires_in=300) while session_ttl (3600) is active
+    now_box[0] += 400.0
+    assert ui_auth.is_session_expired(session_state, now_fn=now_fn) is True
+
+    caller, token = ui_auth.resolve_authenticated_session(
+        api_client=api_client,
+        config=cfg,
+        session_state=session_state,
+        cookie_handle=cookie_handle,
+        session_store=store,
+        transport=httpx.MockTransport(oidc_transport),
+        now_fn=now_fn,
+    )
+    assert caller is not None
+    assert caller["role"] == "customer"
+    assert token == "ACCESS_2"
+    assert harness_state["refresh_calls"] == ["REFRESH_1"]
+    assert session_state.get(ui_auth.SESSION_COOKIE_CLEAR_KEY) is False
+    assert store.get_session(cookie_handle).refresh_token == "REFRESH_2"
+
+
+def test_concurrent_oidc_refresh_serializes_per_session_and_prevents_reuse(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from src.ui import auth as ui_auth
+
+    now_box, now_fn, store, pkce_store, pending, harness_state, oidc_transport, cfg, api_client = (
+        _build_oidc_test_harness(monkeypatch, refresh_delay_s=0.04, rotate_refresh=True)
+    )
+    base_state: dict = {}
+    ui_auth.init_auth_state(base_state)
+    ui_auth.login_with_oidc_code(
+        api_client=api_client,
+        config=cfg,
+        code="auth-code-concurrent",
+        state=pending.state,
+        session_state=base_state,
+        pkce_store=pkce_store,
+        session_store=store,
+        transport=httpx.MockTransport(oidc_transport),
+        now_fn=now_fn,
+    )
+    cookie_handle = ui_auth.get_session_handle(base_state)
+    assert cookie_handle
+
+    now_box[0] += 400.0
+    barrier = threading.Barrier(4)
+
+    def _worker() -> tuple[bool, str | None]:
+        worker_state = dict(base_state)
+        barrier.wait(timeout=5.0)
+        ok = ui_auth.try_refresh_active_session(
+            api_client=api_client,
+            config=cfg,
+            session_state=worker_state,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+        return ok, ui_auth.get_auth_token(worker_state)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: _worker(), range(4)))
+
+    assert all(ok for ok, _ in results)
+    assert all(tok == "ACCESS_2" for _, tok in results)
+    assert harness_state["refresh_calls"] == ["REFRESH_1"]
+    assert store.get_session(cookie_handle).refresh_token == "REFRESH_2"
+    assert store._refresh_locks == {}
+
+
+def test_resolve_authenticated_session_logs_out_cleanly_on_refresh_failure_and_ttl_expiry(
+    caplog, monkeypatch
+):
+    import logging
+
+    from src.ui import auth as ui_auth
+
+    # Case 1: Refresh fails after access_token expiry -> revokes session & clears cookie
+    now_box, now_fn, store, pkce_store, pending, harness_state, oidc_transport, cfg, api_client = (
+        _build_oidc_test_harness(monkeypatch)
+    )
+    state_fail: dict = {}
+    ui_auth.init_auth_state(state_fail)
+    ui_auth.login_with_oidc_code(
+        api_client=api_client,
+        config=cfg,
+        code="auth-code-fail-refresh",
+        state=pending.state,
+        session_state=state_fail,
+        pkce_store=pkce_store,
+        session_store=store,
+        transport=httpx.MockTransport(oidc_transport),
+        now_fn=now_fn,
+    )
+    handle_fail = ui_auth.get_session_handle(state_fail)
+    harness_state["fail_refresh"] = True
+    now_box[0] += 400.0
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        caller, token = ui_auth.resolve_authenticated_session(
+            api_client=api_client,
+            config=cfg,
+            session_state=state_fail,
+            cookie_handle=handle_fail,
+            session_store=store,
+            transport=httpx.MockTransport(oidc_transport),
+            now_fn=now_fn,
+        )
+    assert caller is None and token is None
+    assert state_fail[ui_auth.SESSION_COOKIE_CLEAR_KEY] is True
+    assert store.get_session(handle_fail) is None
+    assert ui_auth.SESSION_NOTICE_KEY in state_fail
+    for secret in ("ACCESS_1", "REFRESH_1"):
+        assert secret not in caplog.text
+
+    # Case 2: Refreshed token rejected by backend /auth/me (403) -> revokes session & logs out
+    now_box2, now_fn2, store2, pkce_store2, pending2, harness_state2, oidc_transport2, cfg2, api_client2 = (
+        _build_oidc_test_harness(monkeypatch)
+    )
+    state_rbac: dict = {}
+    ui_auth.init_auth_state(state_rbac)
+    ui_auth.login_with_oidc_code(
+        api_client=api_client2,
+        config=cfg2,
+        code="auth-code-rbac-deny",
+        state=pending2.state,
+        session_state=state_rbac,
+        pkce_store=pkce_store2,
+        session_store=store2,
+        transport=httpx.MockTransport(oidc_transport2),
+        now_fn=now_fn2,
+    )
+    handle_rbac = ui_auth.get_session_handle(state_rbac)
+    harness_state2["me_status"] = 403
+    now_box2[0] += 400.0
+    caller2, token2 = ui_auth.resolve_authenticated_session(
+        api_client=api_client2,
+        config=cfg2,
+        session_state=state_rbac,
+        cookie_handle=handle_rbac,
+        session_store=store2,
+        transport=httpx.MockTransport(oidc_transport2),
+        now_fn=now_fn2,
+    )
+    assert caller2 is None and token2 is None
+    assert state_rbac[ui_auth.SESSION_COOKIE_CLEAR_KEY] is True
+    assert store2.get_session(handle_rbac) is None
+
+    # Case 3: Server session TTL elapses -> logs out cleanly even with valid refresh token
+    now_box3, now_fn3, store3, pkce_store3, pending3, _, oidc_transport3, cfg3, api_client3 = (
+        _build_oidc_test_harness(monkeypatch)
+    )
+    state_ttl: dict = {}
+    ui_auth.init_auth_state(state_ttl)
+    ui_auth.login_with_oidc_code(
+        api_client=api_client3,
+        config=cfg3,
+        code="auth-code-ttl-expiry",
+        state=pending3.state,
+        session_state=state_ttl,
+        pkce_store=pkce_store3,
+        session_store=store3,
+        transport=httpx.MockTransport(oidc_transport3),
+        now_fn=now_fn3,
+    )
+    handle_ttl = ui_auth.get_session_handle(state_ttl)
+    now_box3[0] += 4000.0
+    caller3, token3 = ui_auth.resolve_authenticated_session(
+        api_client=api_client3,
+        config=cfg3,
+        session_state=state_ttl,
+        cookie_handle=handle_ttl,
+        session_store=store3,
+        transport=httpx.MockTransport(oidc_transport3),
+        now_fn=now_fn3,
+    )
+    assert caller3 is None and token3 is None
+    assert state_ttl[ui_auth.SESSION_COOKIE_CLEAR_KEY] is True
+    assert store3.get_session(handle_ttl) is None

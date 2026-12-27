@@ -4,10 +4,17 @@ import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.components import (
+    bump_action_generation,
+    finish_ui_action,
     format_status_badge,
+    get_action_key,
+    is_action_busy,
     render_api_error,
+    render_flash_feedback,
     render_key_value_grid,
     render_page_banner,
+    set_flash_feedback,
+    try_begin_action,
 )
 
 _CLOSED_RECONCILIATION_STATUSES = frozenset({"resolved", "rejected"})
@@ -117,16 +124,19 @@ def render_reconciliation_dashboard(
     with col_f4:
         offset = st.number_input("Offset", min_value=0, value=0, step=5)
 
-    try:
-        cases_data = client.list_reconciliation_cases(
-            limit=int(limit),
-            offset=int(offset),
-            status=None if status_filter == "all" else status_filter,
-            reason=None if reason_filter == "all" else reason_filter,
-        )
-    except ViraAPIError as exc:
-        render_api_error(exc)
-        return
+    with st.spinner("Loading reconciliation cases..."):
+        try:
+            cases_data = client.list_reconciliation_cases(
+                limit=int(limit),
+                offset=int(offset),
+                status=None if status_filter == "all" else status_filter,
+                reason=None if reason_filter == "all" else reason_filter,
+            )
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
 
     items = list(cases_data.get("items") or [])
     open_esc = sum(
@@ -180,11 +190,18 @@ def render_reconciliation_dashboard(
         key="fin_selected_case_id",
     )
 
-    try:
-        detail = client.get_reconciliation_case(int(selected_case_id))
-    except ViraAPIError as exc:
-        render_api_error(exc)
-        return
+    with st.spinner("Loading reconciliation case details..."):
+        try:
+            detail = client.get_reconciliation_case(int(selected_case_id))
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
+
+    flash_slot = st.empty()
+    with flash_slot.container():
+        render_flash_feedback(scope=f"fin_{selected_case_id}")
 
     case_obj = detail.get("case") or {}
     closed = is_case_closed(case_obj)
@@ -282,43 +299,117 @@ def render_reconciliation_dashboard(
     )
 
     with t_assign:
-        if st.button("Assign Case to Me", key="fin_assign_btn", type="primary"):
-            with st.spinner("Assigning reconciliation case..."):
-                try:
-                    res = client.assign_reconciliation_case(int(selected_case_id))
-                except ViraAPIError as exc:
-                    render_api_error(exc)
-                else:
-                    st.success(
-                        f"{res.get('message')} (mode: `{res.get('execution_mode')}`)"
-                    )
+        assign_key = f"fin_assign_{selected_case_id}"
+        assign_slot = st.empty()
+        if assign_slot.button(
+            "Assign Case to Me",
+            key=get_action_key(assign_key),
+            type="primary",
+            disabled=is_action_busy(assign_key),
+        ):
+            if not try_begin_action(assign_key):
+                st.warning("Case assignment is already in progress.")
+            else:
+                next_gen = bump_action_generation(assign_key)
+                assign_slot.button(
+                    "Assign Case to Me",
+                    key=f"{assign_key}_busy_{next_gen}",
+                    type="primary",
+                    disabled=True,
+                )
+                assign_ok = False
+                with st.spinner("Assigning reconciliation case..."):
+                    try:
+                        res = client.assign_reconciliation_case(int(selected_case_id))
+                    except ViraAPIError as exc:
+                        if exc.is_unauthorized:
+                            raise
+                        render_api_error(exc)
+                    else:
+                        assign_ok = True
+                        set_flash_feedback(
+                            "success",
+                            f"{res.get('message')} (mode: `{res.get('execution_mode')}`)",
+                            scope=f"fin_{selected_case_id}",
+                        )
+                    finally:
+                        finish_ui_action(assign_key)
+                        if not assign_ok:
+                            assign_slot.button(
+                                "Assign Case to Me",
+                                key=get_action_key(assign_key),
+                                type="primary",
+                                disabled=False,
+                            )
+                if assign_ok:
                     st.rerun()
 
+        note_key = f"fin_note_{selected_case_id}"
         with st.form("fin_note_form"):
             note_text = st.text_area("Add Investigation Note", max_chars=1000)
-            submit_note = st.form_submit_button("Append Note", type="primary")
+            note_slot = st.empty()
+            submit_note = note_slot.form_submit_button(
+                "Append Note",
+                type="primary",
+                key=get_action_key(note_key),
+                disabled=is_action_busy(note_key),
+            )
         if submit_note:
             try:
                 clean_note = validate_reconciliation_note(note_text)
             except ValueError as val_err:
                 st.warning(str(val_err))
             else:
-                try:
-                    res = client.add_reconciliation_note(int(selected_case_id), note=clean_note)
-                except ViraAPIError as exc:
-                    render_api_error(exc)
+                if not try_begin_action(note_key):
+                    st.warning("Note submission is already in progress.")
                 else:
-                    st.success(
-                        f"{res.get('message')} (mode: `{res.get('execution_mode')}`)"
+                    next_gen = bump_action_generation(note_key)
+                    note_slot.form_submit_button(
+                        "Append Note",
+                        type="primary",
+                        key=f"{note_key}_busy_{next_gen}",
+                        disabled=True,
                     )
-                    st.rerun()
+                    note_ok = False
+                    with st.spinner("Saving investigation note..."):
+                        try:
+                            res = client.add_reconciliation_note(int(selected_case_id), note=clean_note)
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            render_api_error(exc)
+                        else:
+                            note_ok = True
+                            set_flash_feedback(
+                                "success",
+                                f"{res.get('message')} (mode: `{res.get('execution_mode')}`)",
+                                scope=f"fin_{selected_case_id}",
+                            )
+                        finally:
+                            finish_ui_action(note_key)
+                            if not note_ok:
+                                note_slot.form_submit_button(
+                                    "Append Note",
+                                    type="primary",
+                                    key=get_action_key(note_key),
+                                    disabled=False,
+                                )
+                    if note_ok:
+                        st.rerun()
 
     with t_verify:
+        ver_key = f"fin_verify_{selected_case_id}"
         with st.form("fin_verify_form"):
             verified_outcome = st.selectbox("Verified Gateway Outcome", options=list(_ALLOWED_OUTCOMES))
             gw_ref = st.text_input("Gateway Reference (required for payment_succeeded)", max_chars=128)
             ver_note = st.text_area("Verification Note (Optional)", max_chars=1000)
-            submit_ver = st.form_submit_button("Record Verified Outcome", type="primary")
+            ver_slot = st.empty()
+            submit_ver = ver_slot.form_submit_button(
+                "Record Verified Outcome",
+                type="primary",
+                key=get_action_key(ver_key),
+                disabled=is_action_busy(ver_key),
+            )
         if submit_ver:
             try:
                 payload = validate_reconciliation_verification(
@@ -329,39 +420,101 @@ def render_reconciliation_dashboard(
             except ValueError as val_err:
                 st.warning(str(val_err))
             else:
-                try:
-                    res = client.verify_reconciliation_outcome(int(selected_case_id), **payload)
-                except ViraAPIError as exc:
-                    render_api_error(exc)
+                if not try_begin_action(ver_key):
+                    st.warning("Verification update is already in progress.")
                 else:
-                    st.success(
-                        f"{res.get('message')} (mode: `{res.get('execution_mode')}`)"
+                    next_gen = bump_action_generation(ver_key)
+                    ver_slot.form_submit_button(
+                        "Record Verified Outcome",
+                        type="primary",
+                        key=f"{ver_key}_busy_{next_gen}",
+                        disabled=True,
                     )
-                    st.rerun()
+                    ver_ok = False
+                    with st.spinner("Recording verified gateway outcome..."):
+                        try:
+                            res = client.verify_reconciliation_outcome(int(selected_case_id), **payload)
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            render_api_error(exc)
+                        else:
+                            ver_ok = True
+                            set_flash_feedback(
+                                "success",
+                                f"{res.get('message')} (mode: `{res.get('execution_mode')}`)",
+                                scope=f"fin_{selected_case_id}",
+                            )
+                        finally:
+                            finish_ui_action(ver_key)
+                            if not ver_ok:
+                                ver_slot.form_submit_button(
+                                    "Record Verified Outcome",
+                                    type="primary",
+                                    key=get_action_key(ver_key),
+                                    disabled=False,
+                                )
+                    if ver_ok:
+                        st.rerun()
 
     with t_esc:
+        esc_key = f"fin_esc_{selected_case_id}"
         with st.form("fin_escalate_form"):
             esc_reason = st.text_area("Escalation Reason", max_chars=500)
-            submit_esc = st.form_submit_button("Escalate to Finance", type="primary")
+            esc_slot = st.empty()
+            submit_esc = esc_slot.form_submit_button(
+                "Escalate to Finance",
+                type="primary",
+                key=get_action_key(esc_key),
+                disabled=is_action_busy(esc_key),
+            )
         if submit_esc:
             try:
                 clean_esc = validate_reconciliation_escalation(esc_reason)
             except ValueError as val_err:
                 st.warning(str(val_err))
             else:
-                try:
-                    res = client.escalate_reconciliation_case(
-                        int(selected_case_id), escalation_reason=clean_esc
-                    )
-                except ViraAPIError as exc:
-                    render_api_error(exc)
+                if not try_begin_action(esc_key):
+                    st.warning("Escalation is already in progress.")
                 else:
-                    st.success(
-                        f"{res.get('message')} (mode: `{res.get('execution_mode')}`)"
+                    next_gen = bump_action_generation(esc_key)
+                    esc_slot.form_submit_button(
+                        "Escalate to Finance",
+                        type="primary",
+                        key=f"{esc_key}_busy_{next_gen}",
+                        disabled=True,
                     )
-                    st.rerun()
+                    esc_ok = False
+                    with st.spinner("Escalating reconciliation case to finance..."):
+                        try:
+                            res = client.escalate_reconciliation_case(
+                                int(selected_case_id), escalation_reason=clean_esc
+                            )
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            render_api_error(exc)
+                        else:
+                            esc_ok = True
+                            set_flash_feedback(
+                                "success",
+                                f"{res.get('message')} (mode: `{res.get('execution_mode')}`)",
+                                scope=f"fin_{selected_case_id}",
+                            )
+                        finally:
+                            finish_ui_action(esc_key)
+                            if not esc_ok:
+                                esc_slot.form_submit_button(
+                                    "Escalate to Finance",
+                                    type="primary",
+                                    key=get_action_key(esc_key),
+                                    disabled=False,
+                                )
+                    if esc_ok:
+                        st.rerun()
 
     with t_res:
+        res_key = f"fin_resolve_{selected_case_id}"
         with st.form("fin_resolve_form"):
             res_decision = st.selectbox("Resolution Decision", options=list(_ALLOWED_RESOLUTIONS))
             res_gw_ref = st.text_input(
@@ -373,7 +526,13 @@ def render_reconciliation_dashboard(
             confirmed = st.checkbox(
                 "I confirm this reconciliation resolution is backed by verified evidence"
             )
-            submit_res = st.form_submit_button("Submit Resolution", type="primary")
+            res_slot = st.empty()
+            submit_res = res_slot.form_submit_button(
+                "Submit Resolution",
+                type="primary",
+                key=get_action_key(res_key),
+                disabled=is_action_busy(res_key),
+            )
         st.warning(
             "Resolution transitions are final for `payment_succeeded` and `reject_reconciliation`. "
             "No automatic payment execution or retry occurs from reconciliation."
@@ -389,19 +548,49 @@ def render_reconciliation_dashboard(
             except ValueError as val_err:
                 st.warning(str(val_err))
             else:
-                try:
-                    res = client.resolve_reconciliation_case(int(selected_case_id), **payload)
-                except ViraAPIError as exc:
-                    render_api_error(exc)
+                if not try_begin_action(res_key):
+                    st.warning("Resolution submission is already in progress.")
                 else:
-                    st.success(
-                        f"{res.get('message')} (mode: `{res.get('execution_mode')}`)"
+                    next_gen = bump_action_generation(res_key)
+                    res_slot.form_submit_button(
+                        "Submit Resolution",
+                        type="primary",
+                        key=f"{res_key}_busy_{next_gen}",
+                        disabled=True,
                     )
-                    st.write(
-                        {
-                            "reconciliation_status": res.get("reconciliation_status"),
-                            "refund_status": res.get("refund_status"),
-                            "retry_permitted": res.get("retry_permitted"),
-                            "execution_mode": res.get("execution_mode"),
-                        }
-                    )
+                    keep_disabled = False
+                    res_data: dict[str, Any] | None = None
+                    res_exc: ViraAPIError | None = None
+                    with st.spinner("Submitting final reconciliation resolution..."):
+                        try:
+                            res_data = client.resolve_reconciliation_case(int(selected_case_id), **payload)
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            res_exc = exc
+                        else:
+                            keep_disabled = is_case_closed(res_data)
+                        finally:
+                            finish_ui_action(res_key)
+                            if not keep_disabled:
+                                res_slot.form_submit_button(
+                                    "Submit Resolution",
+                                    type="primary",
+                                    key=get_action_key(res_key),
+                                    disabled=False,
+                                )
+
+                    if res_exc is not None:
+                        render_api_error(res_exc)
+                    elif res_data is not None:
+                        st.success(
+                            f"{res_data.get('message')} (mode: `{res_data.get('execution_mode')}`)"
+                        )
+                        st.write(
+                            {
+                                "reconciliation_status": res_data.get("reconciliation_status"),
+                                "refund_status": res_data.get("refund_status"),
+                                "retry_permitted": res_data.get("retry_permitted"),
+                                "execution_mode": res_data.get("execution_mode"),
+                            }
+                        )

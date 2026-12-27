@@ -1,25 +1,38 @@
+import json
 import re
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.auth import (
     ROLE_LABELS,
+    SESSION_CALLER_KEY,
+    SESSION_COOKIE_CLEAR_KEY,
+    SESSION_NOTICE_KEY,
+    SESSION_TOKEN_KEY,
+    UI_SESSION_COOKIE_NAME,
     get_allowed_pages_for_role,
-    get_auth_token,
-    get_authenticated_caller,
     get_id_token,
+    get_session_handle,
     init_auth_state,
     login_with_oidc_code,
     login_with_token,
     logout,
+    resolve_authenticated_session,
     resolve_oidc_endpoints,
+    try_refresh_active_session,
 )
 from src.ui.components import (
     apply_dashboard_styles,
     apply_login_styles,
+    bump_action_generation,
+    finish_ui_action,
+    get_action_key,
+    is_action_busy,
     render_api_error,
     render_backend_health_banner,
+    try_begin_action,
 )
 from src.ui.config import UIConfig
 from src.ui.oidc import (
@@ -48,6 +61,54 @@ def _sanitize_oauth_error_code(raw_error: object) -> str:
     return "invalid_or_unknown_error"
 
 
+def _read_browser_session_cookie() -> str | None:
+    try:
+        cookies = getattr(st.context, "cookies", None)
+        if cookies is None:
+            return None
+        raw = cookies.get(UI_SESSION_COOKIE_NAME)
+        return str(raw).strip() if raw else None
+    except Exception:
+        return None
+
+
+def _sync_browser_session_cookie(config: UIConfig) -> None:
+    """Persist or clear the opaque signed UI session handle cookie (`vira_ui_session`).
+
+    Never writes access tokens, refresh tokens, ID tokens, or PII to cookies/localStorage.
+    """
+    clear_pending = bool(st.session_state.pop(SESSION_COOKIE_CLEAR_KEY, False))
+    handle = get_session_handle(st.session_state)
+    current_cookie = _read_browser_session_cookie()
+    already_synced = st.session_state.get("_vira_cookie_synced_handle")
+
+    if clear_pending:
+        st.session_state.pop("_vira_cookie_synced_handle", None)
+        js = (
+            "<script>(function(){try{var p=window.parent||window;"
+            "var s=p.location&&p.location.protocol==='https:'?'; Secure':'';"
+            f"p.document.cookie={json.dumps(UI_SESSION_COOKIE_NAME + '=; Path=/; Max-Age=0; SameSite=Lax')}+s;"
+            "}catch(e){}})();</script>"
+        )
+    elif handle and handle != current_cookie and already_synced != handle:
+        st.session_state["_vira_cookie_synced_handle"] = handle
+        ttl = max(60, int(config.session_ttl_seconds))
+        cookie_val = f"{UI_SESSION_COOKIE_NAME}={handle}; Path=/; Max-Age={ttl}; SameSite=Lax"
+        js = (
+            "<script>(function(){try{var p=window.parent||window;"
+            "var s=p.location&&p.location.protocol==='https:'?'; Secure':'';"
+            f"p.document.cookie={json.dumps(cookie_val)}+s;"
+            "}catch(e){}})();</script>"
+        )
+    else:
+        return
+
+    try:
+        components.html(js, height=0, width=0)
+    except Exception:
+        pass
+
+
 def _render_oidc_login(base_client: ViraAPIClient, config: UIConfig) -> None:
     """Render OIDC Authorization Code + PKCE login & callback handler."""
     params = st.query_params
@@ -65,32 +126,35 @@ def _render_oidc_login(base_client: ViraAPIClient, config: UIConfig) -> None:
         st.error("Identity provider sign-in was declined or returned an error.")
     elif code and state_param:
         st.query_params.clear()
-        try:
-            identity = login_with_oidc_code(
-                api_client=base_client,
-                code=str(code),
-                state=str(state_param),
-                config=config,
-                session_state=st.session_state,
-            )
-        except (OIDCAuthenticationError, ValueError) as oidc_err:
-            logger.warning(
-                "OIDC sign-in failed at stage=oidc_callback exc=%s",
-                type(oidc_err).__name__,
-            )
-            st.error(str(oidc_err))
-        except ViraAPIError as api_err:
-            logger.warning(
-                "OIDC sign-in failed at stage=backend_auth_me exc=%s status=%s code=%s",
-                type(api_err).__name__,
-                api_err.status_code,
-                api_err.error_code,
-            )
-            render_api_error(api_err)
-        else:
-            st.success(f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')}).")
-            st.rerun()
-            return
+        with st.spinner("Completing sign-in and verifying your session..."):
+            try:
+                identity = login_with_oidc_code(
+                    api_client=base_client,
+                    code=str(code),
+                    state=str(state_param),
+                    config=config,
+                    session_state=st.session_state,
+                )
+            except (OIDCAuthenticationError, ValueError) as oidc_err:
+                logger.warning(
+                    "OIDC sign-in failed at stage=oidc_callback exc=%s",
+                    type(oidc_err).__name__,
+                )
+                st.error(str(oidc_err))
+            except ViraAPIError as api_err:
+                logger.warning(
+                    "OIDC sign-in failed at stage=backend_auth_me exc=%s status=%s code=%s",
+                    type(api_err).__name__,
+                    api_err.status_code,
+                    api_err.error_code,
+                )
+                render_api_error(api_err)
+            else:
+                st.session_state["_vira_login_toast"] = (
+                    f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')})."
+                )
+                st.rerun()
+                return
 
     try:
         endpoints = resolve_oidc_endpoints(config)
@@ -199,10 +263,40 @@ def main() -> None:
     config = UIConfig.from_env()
     base_client = ViraAPIClient(config=config)
 
-    caller = get_authenticated_caller(st.session_state)
-    token = get_auth_token(st.session_state)
+    has_raw_session = bool(
+        isinstance(st.session_state.get(SESSION_CALLER_KEY), dict)
+        and st.session_state.get(SESSION_TOKEN_KEY)
+    )
+    has_oidc_callback = bool(
+        st.query_params.get("code") and st.query_params.get("state")
+    ) or bool(st.query_params.get("error"))
+    if (
+        not has_raw_session
+        and not has_oidc_callback
+        and not st.session_state.get(SESSION_COOKIE_CLEAR_KEY)
+    ):
+        cookie_handle = _read_browser_session_cookie()
+        if cookie_handle:
+            with st.spinner("Restoring your session..."):
+                caller, token = resolve_authenticated_session(
+                    api_client=base_client,
+                    config=config,
+                    session_state=st.session_state,
+                    cookie_handle=cookie_handle,
+                    has_oidc_callback=has_oidc_callback,
+                )
+        else:
+            caller, token = None, None
+    else:
+        caller, token = resolve_authenticated_session(
+            api_client=base_client,
+            config=config,
+            session_state=st.session_state,
+            has_oidc_callback=has_oidc_callback,
+        )
 
     if caller is None or token is None:
+        _sync_browser_session_cookie(config)
         apply_login_styles()
         service_unavailable = False
         try:
@@ -227,6 +321,13 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
 
+                auth_notice = st.session_state.pop(SESSION_NOTICE_KEY, None)
+                if isinstance(auth_notice, tuple) and len(auth_notice) == 2:
+                    n_level, n_msg = auth_notice
+                    getattr(st, n_level if n_level in {"info", "warning", "error", "success"} else "warning")(
+                        n_msg
+                    )
+
                 if service_unavailable:
                     st.warning("Service Unavailable: Please try again in a moment.")
 
@@ -246,26 +347,68 @@ def main() -> None:
                         type="password",
                         placeholder="Enter development bearer token...",
                     )
-                    submit_login = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+                    login_slot = st.empty()
+                    submit_login = login_slot.form_submit_button(
+                        "Sign In",
+                        type="primary",
+                        use_container_width=True,
+                        key=get_action_key("dev_login"),
+                        disabled=is_action_busy("dev_login"),
+                    )
 
                 if submit_login:
-                    try:
-                        identity = login_with_token(
-                            api_client=base_client,
-                            token=raw_token,
-                            session_state=st.session_state,
-                        )
-                    except ValueError as val_err:
-                        st.error(str(val_err))
-                    except ViraAPIError as api_err:
-                        render_api_error(api_err)
+                    if not try_begin_action("dev_login"):
+                        st.warning("Sign-in is already in progress. Please wait.")
                     else:
-                        st.success(f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')}).")
-                        st.rerun()
+                        next_gen = bump_action_generation("dev_login")
+                        login_slot.form_submit_button(
+                            "Sign In",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"dev_login_busy_{next_gen}",
+                            disabled=True,
+                        )
+                        login_ok = False
+                        with st.spinner("Verifying credentials..."):
+                            try:
+                                identity = login_with_token(
+                                    api_client=base_client,
+                                    token=raw_token,
+                                    session_state=st.session_state,
+                                    session_ttl_seconds=config.session_ttl_seconds,
+                                )
+                            except ValueError as val_err:
+                                st.error(str(val_err))
+                            except ViraAPIError as api_err:
+                                render_api_error(api_err)
+                            else:
+                                login_ok = True
+                                st.session_state["_vira_login_toast"] = (
+                                    f"Signed in as `{identity.get('caller_id')}` ({identity.get('role')})."
+                                )
+                            finally:
+                                finish_ui_action("dev_login")
+                                if not login_ok:
+                                    login_slot.form_submit_button(
+                                        "Sign In",
+                                        type="primary",
+                                        use_container_width=True,
+                                        key=get_action_key("dev_login"),
+                                        disabled=False,
+                                    )
+                        if login_ok:
+                            st.rerun()
         return
 
     role = str(caller.get("role") or "")
     allowed_pages = get_allowed_pages_for_role(role)
+
+    login_toast = st.session_state.pop("_vira_login_toast", None)
+    if login_toast:
+        try:
+            st.toast(str(login_toast))
+        except Exception:
+            pass
 
     st.sidebar.markdown(
         """
@@ -297,23 +440,12 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    if not allowed_pages:
-        st.error("No permitted dashboard is available for your role.")
-        if st.sidebar.button("Sign Out"):
-            logout(st.session_state)
-            st.rerun()
-        return
-
-    st.sidebar.divider()
-    page_key = st.sidebar.radio(
-        "Workspace",
-        options=list(allowed_pages),
-        format_func=lambda k: ROLE_LABELS.get(role, k),
-    )
-
-    if st.sidebar.button("Sign Out", use_container_width=True):
+    def _perform_sign_out() -> None:
         id_token_hint = get_id_token(st.session_state)
-        logout(st.session_state)
+        logout(
+            st.session_state,
+            notice=("info", "You have been signed out."),
+        )
         if config.is_oidc_enabled:
             try:
                 ep = resolve_oidc_endpoints(config)
@@ -328,7 +460,33 @@ def main() -> None:
                     st.session_state["_vira_pending_rp_logout_url"] = rp_logout_url
             except OIDCAuthenticationError:
                 pass
+
+    if not allowed_pages:
+        st.error("No permitted dashboard is available for your role.")
+        if st.sidebar.button("Sign Out", disabled=is_action_busy("sign_out")):
+            with st.spinner("Signing out..."):
+                _perform_sign_out()
+            st.rerun()
+        return
+
+    st.sidebar.divider()
+    page_key = st.sidebar.radio(
+        "Workspace",
+        options=list(allowed_pages),
+        format_func=lambda k: ROLE_LABELS.get(role, k),
+    )
+
+    if st.sidebar.button(
+        "Sign Out",
+        use_container_width=True,
+        disabled=is_action_busy("sign_out"),
+    ):
+        with st.spinner("Signing out..."):
+            _perform_sign_out()
         st.rerun()
+
+    with st.sidebar:
+        _sync_browser_session_cookie(config)
 
     authed_client = base_client.with_token(token)
 
@@ -345,7 +503,19 @@ def main() -> None:
             st.error("Unauthorized workspace selection.")
     except ViraAPIError as exc:
         if exc.is_unauthorized:
-            logout(st.session_state)
-            st.error("Session credentials expired or rejected by backend. Please sign in again.")
+            if try_refresh_active_session(
+                api_client=base_client,
+                config=config,
+                session_state=st.session_state,
+            ):
+                st.session_state["_vira_login_toast"] = (
+                    "Your session token was refreshed automatically. Please retry your action if it did not complete."
+                )
+                st.rerun()
+            logout(
+                st.session_state,
+                notice=("warning", "Session credentials expired or were rejected by backend. Please sign in again."),
+            )
+            st.rerun()
         else:
             render_api_error(exc)

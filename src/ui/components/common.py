@@ -948,6 +948,79 @@ def render_api_error(exc: ViraAPIError) -> None:
                 st.write(f"- {item}")
 
 
+_ALLOWED_FLASH_LEVELS = frozenset({"success", "info", "warning", "error"})
+
+
+def set_flash_feedback(level: str, message: str, *, scope: str = "global") -> None:
+    """Queue a one-shot status banner to display cleanly after `st.rerun()`."""
+    norm_level = level.strip().lower()
+    if norm_level not in _ALLOWED_FLASH_LEVELS:
+        norm_level = "info"
+    store = dict(st.session_state.get("_vira_flash_feedback") or {})
+    store[scope] = (norm_level, str(message))
+    st.session_state["_vira_flash_feedback"] = store
+
+
+def render_flash_feedback(*, scope: str = "global") -> None:
+    """Render and consume any queued one-shot status banner for `scope`."""
+    store = dict(st.session_state.get("_vira_flash_feedback") or {})
+    entry = store.pop(scope, None)
+    if entry is None:
+        return
+    st.session_state["_vira_flash_feedback"] = store
+    level, message = entry
+    fn = getattr(st, level if level in _ALLOWED_FLASH_LEVELS else "info", None)
+    if callable(fn):
+        fn(message)
+
+
+def is_action_busy(action_key: str) -> bool:
+    """Return True while `action_key` has an in-flight API submission."""
+    return bool(st.session_state.get(f"_vira_busy_{action_key}"))
+
+
+def get_action_key(action_key: str) -> str:
+    """Return the active generation-scoped widget key for a slot-rendered button."""
+    gen = int(st.session_state.get(f"_vira_gen_{action_key}", 0))
+    return f"{action_key}_g{gen}"
+
+
+def bump_action_generation(action_key: str) -> int:
+    """Advance and return the generation counter for a slot-rendered button."""
+    gen_key = f"_vira_gen_{action_key}"
+    next_gen = int(st.session_state.get(gen_key, 0)) + 1
+    st.session_state[gen_key] = next_gen
+    return next_gen
+
+
+def try_begin_action(action_key: str) -> bool:
+    """Atomically claim an in-flight lock so concurrent/duplicate clicks cannot double-submit."""
+    if is_action_busy(action_key):
+        return False
+    st.session_state[f"_vira_busy_{action_key}"] = True
+    return True
+
+
+def finish_ui_action(action_key: str) -> None:
+    """Release an in-flight action lock after execution completes or fails."""
+    st.session_state[f"_vira_busy_{action_key}"] = False
+
+
+def set_action_result(result_key: str, value: Any) -> None:
+    """Persist structured action outcome across `st.rerun()`."""
+    st.session_state[f"_vira_result_{result_key}"] = value
+
+
+def get_action_result(result_key: str, default: Any = None) -> Any:
+    """Retrieve persisted action outcome if present."""
+    return st.session_state.get(f"_vira_result_{result_key}", default)
+
+
+def pop_action_result(result_key: str, default: Any = None) -> Any:
+    """Retrieve and clear persisted one-shot action outcome."""
+    return st.session_state.pop(f"_vira_result_{result_key}", default)
+
+
 def render_backend_health_banner(client: ViraAPIClient) -> dict[str, Any] | None:
     """Fetch GET /health safely for the sidebar status card."""
     try:

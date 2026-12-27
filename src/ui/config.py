@@ -46,6 +46,8 @@ class UIConfig:
     oidc_end_session_endpoint: str | None = None
     oidc_redirect_uri: str = "http://127.0.0.1:8501"
     oidc_scopes: str = "openid profile email"
+    session_ttl_seconds: int = 28800
+    token_refresh_leeway_seconds: int = 60
 
     @property
     def is_oidc_enabled(self) -> bool:
@@ -85,4 +87,8 @@ class UIConfig:
                 or os.getenv("OIDC_SCOPES")
                 or "openid profile email"
             ).strip(),
+            session_ttl_seconds=_read_int_env("VIRA_UI_SESSION_TTL_SECONDS", 28800),
+            token_refresh_leeway_seconds=_read_int_env(
+                "VIRA_UI_TOKEN_REFRESH_LEEWAY_SECONDS", 60
+            ),
         )

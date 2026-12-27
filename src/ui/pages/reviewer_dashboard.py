@@ -4,11 +4,20 @@ import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.components import (
+    bump_action_generation,
+    finish_ui_action,
     format_status_badge,
+    get_action_key,
+    get_action_result,
+    is_action_busy,
     render_api_error,
+    render_flash_feedback,
     render_key_value_grid,
     render_page_banner,
     render_status_pill,
+    set_action_result,
+    set_flash_feedback,
+    try_begin_action,
 )
 
 
@@ -78,16 +87,19 @@ def render_reviewer_dashboard(
     with col_f4:
         offset = st.number_input("Offset", min_value=0, value=0, step=5)
 
-    try:
-        queue_data = client.list_reviews(
-            limit=int(limit),
-            offset=int(offset),
-            status=None if status_filter == "all" else status_filter,
-            queue_scope=queue_scope,
-        )
-    except ViraAPIError as exc:
-        render_api_error(exc)
-        return
+    with st.spinner("Loading review queue..."):
+        try:
+            queue_data = client.list_reviews(
+                limit=int(limit),
+                offset=int(offset),
+                status=None if status_filter == "all" else status_filter,
+                queue_scope=queue_scope,
+            )
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
 
     items = list(queue_data.get("items") or [])
     unclaimed_cnt = sum(1 for it in items if not it.get("is_claimed"))
@@ -129,11 +141,18 @@ def render_reviewer_dashboard(
         key="rev_selected_approval_id",
     )
 
-    try:
-        detail = client.get_review_detail(int(selected_approval_id))
-    except ViraAPIError as exc:
-        render_api_error(exc)
-        return
+    with st.spinner("Loading review item details..."):
+        try:
+            detail = client.get_review_detail(int(selected_approval_id))
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
+
+    rev_flash_slot = st.empty()
+    with rev_flash_slot.container():
+        render_flash_feedback(scope=f"rev_{selected_approval_id}")
 
     st.divider()
     c1, c2, c3, c4 = st.columns(4)
@@ -205,16 +224,57 @@ def render_reviewer_dashboard(
 
     with col_claim:
         st.subheader("1. Claim Review Item")
+        claim_action_key = f"rev_claim_{selected_approval_id}"
         if can_claim_review(detail):
             st.info("Queued approval ready to be claimed by an authorized reviewer.")
-            if st.button("Claim Queued Approval", type="primary", key="rev_claim_btn", use_container_width=True):
-                with st.spinner("Claiming approval..."):
-                    try:
-                        claim_res = client.claim_review(int(selected_approval_id))
-                    except ViraAPIError as exc:
-                        render_api_error(exc)
-                    else:
-                        st.success(claim_res.get("message", "Approval claimed."))
+            claim_slot = st.empty()
+            if claim_slot.button(
+                "Claim Queued Approval",
+                type="primary",
+                key=get_action_key(claim_action_key),
+                use_container_width=True,
+                disabled=is_action_busy(claim_action_key),
+            ):
+                if not try_begin_action(claim_action_key):
+                    st.warning("Claim request is already in progress. Please wait.")
+                else:
+                    next_gen = bump_action_generation(claim_action_key)
+                    claim_slot.button(
+                        "Claim Queued Approval",
+                        type="primary",
+                        key=f"{claim_action_key}_busy_{next_gen}",
+                        use_container_width=True,
+                        disabled=True,
+                    )
+                    claimed_ok = False
+                    claim_exc: ViraAPIError | None = None
+                    with st.spinner("Claiming queued approval..."):
+                        try:
+                            claim_res = client.claim_review(int(selected_approval_id))
+                        except ViraAPIError as exc:
+                            if exc.is_unauthorized:
+                                raise
+                            claim_exc = exc
+                        else:
+                            claimed_ok = True
+                            set_flash_feedback(
+                                "success",
+                                claim_res.get("message", "Approval claimed."),
+                                scope=f"rev_{selected_approval_id}",
+                            )
+                        finally:
+                            finish_ui_action(claim_action_key)
+                            if not claimed_ok:
+                                claim_slot.button(
+                                    "Claim Queued Approval",
+                                    type="primary",
+                                    key=get_action_key(claim_action_key),
+                                    use_container_width=True,
+                                    disabled=False,
+                                )
+                    if claim_exc is not None:
+                        render_api_error(claim_exc)
+                    elif claimed_ok:
                         st.rerun()
         elif detail.get("is_claimed"):
             st.info(f"Claimed by `{detail.get('reviewer_id')}`.")
@@ -223,6 +283,7 @@ def render_reviewer_dashboard(
 
     with col_decide:
         st.subheader("2. Submit Human Decision")
+        dec_action_key = f"rev_decide_{selected_approval_id}"
         if can_decide_review(detail):
             with st.form("reviewer_decision_form"):
                 decision = st.selectbox(
@@ -236,8 +297,13 @@ def render_reviewer_dashboard(
                 confirmed = st.checkbox(
                     "Confirm final human decision (no automatic payment triggers exist in UI; workflow enforces backend authorization)"
                 )
-                submit_dec = st.form_submit_button(
-                    "Submit Human Decision", type="primary", use_container_width=True
+                dec_slot = st.empty()
+                submit_dec = dec_slot.form_submit_button(
+                    "Submit Human Decision",
+                    type="primary",
+                    use_container_width=True,
+                    key=get_action_key(dec_action_key),
+                    disabled=is_action_busy(dec_action_key),
                 )
 
             if submit_dec:
@@ -250,34 +316,65 @@ def render_reviewer_dashboard(
                 except ValueError as val_err:
                     st.warning(str(val_err))
                 else:
-                    with st.spinner("Submitting decision to workflow..."):
-                        try:
-                            dec_res = client.submit_review_decision(
-                                int(selected_approval_id),
-                                decision=payload["decision"],
-                                comments=payload.get("comments"),
-                            )
-                        except ViraAPIError as exc:
-                            render_api_error(exc)
-                        else:
-                            st.success(dec_res.get("message", "Decision recorded."))
-                            st.write(
-                                {
-                                    "decision": dec_res.get("decision"),
-                                    "refund_status": dec_res.get("refund_status"),
-                                    "workflow_status": dec_res.get("workflow_status"),
-                                    "approval_verified": dec_res.get("approval_verified"),
-                                    "payment_attempts_count": dec_res.get("payment_attempts_count"),
-                                    "requires_manual_reconciliation": dec_res.get(
-                                        "requires_manual_reconciliation"
-                                    ),
-                                    "idempotent_replay": dec_res.get("idempotent_replay"),
-                                }
-                            )
+                    if not try_begin_action(dec_action_key):
+                        st.warning("Decision submission is already in progress. Please wait.")
+                    else:
+                        next_gen = bump_action_generation(dec_action_key)
+                        dec_slot.form_submit_button(
+                            "Submit Human Decision",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"{dec_action_key}_busy_{next_gen}",
+                            disabled=True,
+                        )
+                        dec_ok = False
+                        with st.spinner("Submitting human decision and running downstream workflow..."):
+                            try:
+                                dec_res = client.submit_review_decision(
+                                    int(selected_approval_id),
+                                    decision=payload["decision"],
+                                    comments=payload.get("comments"),
+                                )
+                            except ViraAPIError as exc:
+                                if exc.is_unauthorized:
+                                    raise
+                                render_api_error(exc)
+                            else:
+                                dec_ok = True
+                                set_action_result(dec_action_key, dec_res)
+                            finally:
+                                finish_ui_action(dec_action_key)
+                                if not dec_ok:
+                                    dec_slot.form_submit_button(
+                                        "Submit Human Decision",
+                                        type="primary",
+                                        use_container_width=True,
+                                        key=get_action_key(dec_action_key),
+                                        disabled=False,
+                                    )
+                        if dec_ok:
+                            st.rerun()
         elif not detail.get("is_claimed"):
             st.warning("Claim this queued approval before submitting a decision.")
         else:
             st.info(
                 f"Decision cannot be submitted (current status: `{detail.get('decision')}`, "
                 f"assigned to `{detail.get('reviewer_id')}`)."
+            )
+
+        dec_res = get_action_result(dec_action_key)
+        if isinstance(dec_res, dict):
+            st.success(dec_res.get("message", "Decision recorded."))
+            st.write(
+                {
+                    "decision": dec_res.get("decision"),
+                    "refund_status": dec_res.get("refund_status"),
+                    "workflow_status": dec_res.get("workflow_status"),
+                    "approval_verified": dec_res.get("approval_verified"),
+                    "payment_attempts_count": dec_res.get("payment_attempts_count"),
+                    "requires_manual_reconciliation": dec_res.get(
+                        "requires_manual_reconciliation"
+                    ),
+                    "idempotent_replay": dec_res.get("idempotent_replay"),
+                }
             )

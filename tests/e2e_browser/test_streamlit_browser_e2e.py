@@ -288,8 +288,14 @@ def test_browser_customer_evidence_reviewer_ops_and_rbac_flow(page: Page, tmp_pa
         expect(page.get_by_text("Additional evidence is required")).to_be_visible(timeout=25000)
         ui_logout(page)
 
-        # 3. Customer A logs in -> submits Order 1 -> hits 409 dup -> checks Status -> 403 on Cust B -> uploads evidence
+        # 3. Customer A logs in -> persists across browser reload -> submits Order 1 -> hits 409 dup -> checks Status -> 403 on Cust B -> uploads evidence
         ui_login(page, "tok-browser-cust-a")
+        expect(page.get_by_role("heading", name="Customer Portal")).to_be_visible(timeout=15000)
+        expect(page.locator('[data-testid="stSidebar"]').get_by_text("customer", exact=True)).to_be_visible()
+
+        # Refreshing the browser preserves authenticated session & role without returning to login
+        page.reload(wait_until="domcontentloaded")
+        wait_streamlit_idle(page)
         expect(page.get_by_role("heading", name="Customer Portal")).to_be_visible(timeout=15000)
         expect(page.locator('[data-testid="stSidebar"]').get_by_text("customer", exact=True)).to_be_visible()
 
@@ -353,6 +359,11 @@ def test_browser_customer_evidence_reviewer_ops_and_rbac_flow(page: Page, tmp_pa
         expect(page.get_by_text("False").first).to_be_visible()
         capture_screenshot(page, tmp_path, "browser_evidence_uploaded")
         ui_logout(page)
+
+        # Refreshing after Sign Out must remain logged out
+        page.reload(wait_until="domcontentloaded")
+        wait_streamlit_idle(page)
+        expect(page.get_by_label("Development Bearer Token")).to_be_visible(timeout=15000)
 
         # 4. Unauthorized human reviewer -> 403 REVIEWER_NOT_AUTHORIZED
         ui_login(page, "tok-browser-rev-bad")

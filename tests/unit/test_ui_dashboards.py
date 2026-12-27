@@ -503,3 +503,162 @@ def test_customer_portal_order_selection_eligibility_and_empty_state(monkeypatch
 
     demo_events = _run_portal({"customer_id": 2, "orders": [demo_order], "total": 1}, selected_idx=0)
     assert ("Record Type", "Demo Data (Synthetic)") in demo_events["kv_grids"][0]
+
+
+def test_ui_action_feedback_busy_locks_flash_banners_and_401_propagation(monkeypatch):
+    from src.ui.components import common as ui_common
+    from src.ui.pages import reviewer_dashboard as rd
+
+    fake_state: dict = {}
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(ui_common.st, "session_state", fake_state)
+    monkeypatch.setattr(ui_common.st, "success", lambda m: shown.append(("success", str(m))))
+    monkeypatch.setattr(ui_common.st, "info", lambda m: shown.append(("info", str(m))))
+    monkeypatch.setattr(ui_common.st, "warning", lambda m: shown.append(("warning", str(m))))
+    monkeypatch.setattr(ui_common.st, "error", lambda m: shown.append(("error", str(m))))
+
+    # 1. Duplicate-click lock blocks second try_begin_action while busy and releases cleanly
+    assert ui_common.is_action_busy("claim_1") is False
+    assert ui_common.get_action_key("claim_1") == "claim_1_g0"
+    assert ui_common.try_begin_action("claim_1") is True
+    assert ui_common.is_action_busy("claim_1") is True
+    assert ui_common.try_begin_action("claim_1") is False  # duplicate click blocked
+    assert ui_common.bump_action_generation("claim_1") == 1
+    assert ui_common.get_action_key("claim_1") == "claim_1_g1"
+    ui_common.finish_ui_action("claim_1")
+    assert ui_common.is_action_busy("claim_1") is False
+    assert ui_common.try_begin_action("claim_1") is True
+    ui_common.finish_ui_action("claim_1")
+
+    # 2. Flash feedback persists across rerun & consumes once; unknown level coerces safely
+    ui_common.set_flash_feedback("success", "Approval claimed.", scope="rev_1")
+    ui_common.set_flash_feedback("bogus", "Fallback info.", scope="other")
+    ui_common.render_flash_feedback(scope="rev_1")
+    ui_common.render_flash_feedback(scope="rev_1")  # second call does not re-render
+    ui_common.render_flash_feedback(scope="other")
+    assert shown == [("success", "Approval claimed."), ("info", "Fallback info.")]
+
+    # 3. Dashboard pages re-raise 401 unauthorized so app-level refresh/re-login runs
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def metric(self, *_a, **_kw):
+            return None
+
+        def markdown(self, *_a, **_kw):
+            return None
+
+    monkeypatch.setattr(rd.st, "header", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "selectbox", lambda *_a, **_kw: "all")
+    monkeypatch.setattr(rd.st, "number_input", lambda *_a, **kw: kw.get("value", 0))
+    monkeypatch.setattr(
+        rd.st,
+        "columns",
+        lambda spec: [_Ctx() for _ in (spec if isinstance(spec, list) else range(spec))],
+    )
+    monkeypatch.setattr(rd.st, "spinner", lambda *_a, **_kw: _Ctx())
+    monkeypatch.setattr(rd, "render_page_banner", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd, "render_key_value_grid", lambda *_a, **_kw: None)
+
+    client_401 = ViraAPIClient(
+        base_url="http://api.local",
+        token="expired-tok",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(401, json={"error_code": "HTTP_401", "message": "Expired"})
+        ),
+    )
+    with pytest.raises(ViraAPIError) as exc_info:
+        rd.render_reviewer_dashboard(client=client_401, caller={"reviewer_id": "rev_alice"})
+    assert exc_info.value.is_unauthorized is True
+
+    # 4. In-flight busy lock always clears on API error so user is never stuck disabled
+    class _StopRerun(RuntimeError):
+        pass
+
+    monkeypatch.setattr(rd.st, "rerun", lambda: (_ for _ in ()).throw(_StopRerun()))
+    monkeypatch.setattr(rd.st, "caption", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "divider", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "subheader", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "metric", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "markdown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "dataframe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rd.st, "form", lambda *_a, **_kw: _Ctx())
+    monkeypatch.setattr(rd.st, "form_submit_button", lambda *_a, **_kw: False)
+    monkeypatch.setattr(rd.st, "text_area", lambda *_a, **_kw: "")
+    monkeypatch.setattr(rd.st, "checkbox", lambda *_a, **_kw: False)
+    button_states: list[tuple[str, bool]] = []
+    click_once = {"claim": True}
+
+    def _rec_button(label, **kw):
+        button_states.append((str(label), bool(kw.get("disabled", False))))
+        if label == "Claim Queued Approval" and click_once["claim"]:
+            click_once["claim"] = False
+            return True
+        return False
+
+    monkeypatch.setattr(rd.st, "empty", lambda: rd.st)
+    monkeypatch.setattr(rd.st, "container", lambda: _Ctx())
+    monkeypatch.setattr(rd.st, "button", _rec_button)
+    monkeypatch.setattr(rd, "render_api_error", lambda exc: shown.append(("api_error", exc.error_code)))
+
+    def _claim_fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/reviews":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "approval_id": 11,
+                            "refund_id": 51,
+                            "order_id": 101,
+                            "refund_amount": "50.00",
+                            "refund_status": "pending_approval",
+                            "decision": "pending",
+                            "reviewer_id": "human_review_queue",
+                            "is_claimed": False,
+                            "attempts_used": 0,
+                        }
+                    ],
+                    "total": 1,
+                },
+            )
+        if request.url.path == "/api/v1/reviews/11":
+            return httpx.Response(
+                200,
+                json={
+                    "approval_id": 11,
+                    "refund_id": 51,
+                    "order_id": 101,
+                    "refund_amount": "50.00",
+                    "refund_status": "pending_approval",
+                    "decision": "pending",
+                    "reviewer_id": "human_review_queue",
+                    "is_claimed": False,
+                    "is_assigned_to_caller": False,
+                },
+            )
+        if request.url.path == "/api/v1/reviews/11/claim":
+            return httpx.Response(409, json={"error_code": "ALREADY_CLAIMED", "message": "Claimed elsewhere"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(rd.st, "selectbox", lambda label, options, **_kw: options[0])
+    client_claim_fail = ViraAPIClient(
+        base_url="http://api.local",
+        token="tok-rev",
+        transport=httpx.MockTransport(_claim_fail_handler),
+    )
+
+    # Single click disables button while API runs, handles 409 error cleanly, releases busy lock, and re-enables button
+    rd.render_reviewer_dashboard(client=client_claim_fail, caller={"reviewer_id": "rev_alice"})
+    assert button_states == [
+        ("Claim Queued Approval", False),
+        ("Claim Queued Approval", True),
+        ("Claim Queued Approval", False),
+    ]
+    assert ui_common.is_action_busy("rev_claim_11") is False
+    assert ui_common.get_action_key("rev_claim_11") == "rev_claim_11_g1"
+    assert ("api_error", "ALREADY_CLAIMED") in shown

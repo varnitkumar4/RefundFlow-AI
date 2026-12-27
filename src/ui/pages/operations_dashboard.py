@@ -6,9 +6,16 @@ import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.components import (
+    bump_action_generation,
+    finish_ui_action,
+    get_action_key,
+    is_action_busy,
     render_api_error,
+    render_flash_feedback,
     render_key_value_grid,
     render_page_banner,
+    set_flash_feedback,
+    try_begin_action,
 )
 
 
@@ -35,20 +42,43 @@ def render_operations_dashboard(
         pill_tone="accent",
     )
 
+    ops_flash_slot = st.empty()
+    with ops_flash_slot.container():
+        render_flash_feedback(scope="ops")
     col_top_a, col_top_b = st.columns([3, 1])
-    try:
-        summary = client.get_ops_summary()
-    except ViraAPIError as exc:
-        render_api_error(exc)
-        return
+    with st.spinner("Loading operational telemetry..."):
+        try:
+            summary = client.get_ops_summary()
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
 
     env = summary.get("environment", "unknown")
     auth_mode = summary.get("auth_mode", "unknown")
     with col_top_a:
         st.info(f"Environment: `{env}` | Auth Mode: `{auth_mode}`")
     with col_top_b:
-        if st.button("Refresh Operational Telemetry", use_container_width=True):
-            st.rerun()
+        refresh_slot = st.empty()
+        if refresh_slot.button(
+            "Refresh Operational Telemetry",
+            key=get_action_key("ops_refresh"),
+            use_container_width=True,
+            disabled=is_action_busy("ops_refresh"),
+        ):
+            if try_begin_action("ops_refresh"):
+                next_gen = bump_action_generation("ops_refresh")
+                refresh_slot.button(
+                    "Refresh Operational Telemetry",
+                    key=f"ops_refresh_busy_{next_gen}",
+                    use_container_width=True,
+                    disabled=True,
+                )
+                with st.spinner("Refreshing operational telemetry..."):
+                    finish_ui_action("ops_refresh")
+                    set_flash_feedback("info", "Operational telemetry refreshed.", scope="ops")
+                st.rerun()
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Refunds", int(summary.get("total_refunds") or 0))
@@ -123,20 +153,54 @@ def render_operations_dashboard(
     else:
         st.caption("No active operational alerts.")
 
-    if st.button("Retry Pending / Failed Alert Deliveries", type="primary"):
-        try:
-            rec = client.recover_ops_alerts(limit=25)
-        except ViraAPIError as exc:
-            render_api_error(exc)
+    retry_key = "ops_retry_alerts"
+    retry_slot = st.empty()
+    if retry_slot.button(
+        "Retry Pending / Failed Alert Deliveries",
+        key=get_action_key(retry_key),
+        type="primary",
+        disabled=is_action_busy(retry_key),
+    ):
+        if not try_begin_action(retry_key):
+            st.warning("Alert delivery recovery is already in progress.")
         else:
-            st.success(
-                f"Alert recovery finished: claimed={rec.get('claimed_count')}, "
-                f"delivered={rec.get('delivered_count')}, failed={rec.get('failed_count')}, "
-                f"exhausted={rec.get('exhausted_count')}"
+            next_gen = bump_action_generation(retry_key)
+            retry_slot.button(
+                "Retry Pending / Failed Alert Deliveries",
+                key=f"{retry_key}_busy_{next_gen}",
+                type="primary",
+                disabled=True,
             )
+            rec_data: dict[str, Any] | None = None
+            rec_exc: ViraAPIError | None = None
+            with st.spinner("Retrying pending and failed alert deliveries..."):
+                try:
+                    rec_data = client.recover_ops_alerts(limit=25)
+                except ViraAPIError as exc:
+                    if exc.is_unauthorized:
+                        raise
+                    rec_exc = exc
+                finally:
+                    finish_ui_action(retry_key)
+                    retry_slot.button(
+                        "Retry Pending / Failed Alert Deliveries",
+                        key=get_action_key(retry_key),
+                        type="primary",
+                        disabled=False,
+                    )
+
+            if rec_exc is not None:
+                render_api_error(rec_exc)
+            elif rec_data is not None:
+                st.success(
+                    f"Alert recovery finished: claimed={rec_data.get('claimed_count')}, "
+                    f"delivered={rec_data.get('delivered_count')}, failed={rec_data.get('failed_count')}, "
+                    f"exhausted={rec_data.get('exhausted_count')}"
+                )
 
     st.divider()
     st.subheader("Rate-Limit Window Maintenance")
+    cleanup_key = "ops_rate_limit_cleanup"
     with st.form("rate_limit_cleanup_form"):
         f_col1, f_col2 = st.columns(2)
         retention_seconds = int(
@@ -157,18 +221,50 @@ def render_operations_dashboard(
                 step=50,
             )
         )
-        run_cleanup = st.form_submit_button("Prune Expired Rate-Limit Rows", type="primary")
+        cleanup_slot = st.empty()
+        run_cleanup = cleanup_slot.form_submit_button(
+            "Prune Expired Rate-Limit Rows",
+            key=get_action_key(cleanup_key),
+            type="primary",
+            disabled=is_action_busy(cleanup_key),
+        )
 
     if run_cleanup:
-        try:
-            res = client.trigger_rate_limit_cleanup(
-                retention_seconds=retention_seconds,
-                batch_size=batch_size,
-            )
-        except ViraAPIError as exc:
-            render_api_error(exc)
+        if not try_begin_action(cleanup_key):
+            st.warning("Rate-limit cleanup is already in progress.")
         else:
-            st.success(
-                f"Cleanup finished: deleted={res.get('deleted_count')} "
-                f"(cutoff={res.get('cutoff_window')}, skipped_locked={res.get('skipped_locked')})"
+            next_gen = bump_action_generation(cleanup_key)
+            cleanup_slot.form_submit_button(
+                "Prune Expired Rate-Limit Rows",
+                key=f"{cleanup_key}_busy_{next_gen}",
+                type="primary",
+                disabled=True,
             )
+            cleanup_res: dict[str, Any] | None = None
+            cleanup_exc: ViraAPIError | None = None
+            with st.spinner("Pruning expired rate-limit records..."):
+                try:
+                    cleanup_res = client.trigger_rate_limit_cleanup(
+                        retention_seconds=retention_seconds,
+                        batch_size=batch_size,
+                    )
+                except ViraAPIError as exc:
+                    if exc.is_unauthorized:
+                        raise
+                    cleanup_exc = exc
+                finally:
+                    finish_ui_action(cleanup_key)
+                    cleanup_slot.form_submit_button(
+                        "Prune Expired Rate-Limit Rows",
+                        key=get_action_key(cleanup_key),
+                        type="primary",
+                        disabled=False,
+                    )
+
+            if cleanup_exc is not None:
+                render_api_error(cleanup_exc)
+            elif cleanup_res is not None:
+                st.success(
+                    f"Cleanup finished: deleted={cleanup_res.get('deleted_count')} "
+                    f"(cutoff={cleanup_res.get('cutoff_window')}, skipped_locked={cleanup_res.get('skipped_locked')})"
+                )

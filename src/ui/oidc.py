@@ -57,6 +57,7 @@ class OIDCTokenSet:
     token_type: str = "Bearer"
     expires_in: int | None = None
     id_token: str | None = None
+    refresh_token: str | None = None
 
 
 def generate_pkce_pair() -> tuple[str, str]:
@@ -372,11 +373,121 @@ def exchange_authorization_code(
     raw_id_token = payload.get("id_token")
     id_token = raw_id_token.strip() if isinstance(raw_id_token, str) and raw_id_token.strip() else None
 
+    raw_refresh_token = payload.get("refresh_token")
+    refresh_token = (
+        raw_refresh_token.strip()
+        if isinstance(raw_refresh_token, str) and raw_refresh_token.strip()
+        else None
+    )
+
     return OIDCTokenSet(
         access_token=access_token.strip(),
         token_type=str(payload.get("token_type") or "Bearer"),
         expires_in=expires_in,
         id_token=id_token,
+        refresh_token=refresh_token,
+    )
+
+
+def refresh_access_token(
+    *,
+    token_endpoint: str,
+    client_id: str,
+    refresh_token: str,
+    client_secret: str | None = None,
+    scopes: str | None = None,
+    timeout_seconds: float = 10.0,
+    allow_localhost_http: bool = False,
+    transport: httpx.BaseTransport | None = None,
+) -> OIDCTokenSet:
+    """Exchange an OIDC refresh token (`grant_type=refresh_token`) for a fresh token set."""
+    clean_token_ep = validate_external_https_url(
+        token_endpoint,
+        name="token_endpoint",
+        allow_localhost_http=allow_localhost_http,
+    )
+    clean_client_id = (client_id or "").strip()
+    clean_refresh = (refresh_token or "").strip()
+    if not clean_client_id or not clean_refresh:
+        raise OIDCAuthenticationError("Missing required refresh token exchange fields")
+
+    form_data: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": clean_refresh,
+        "client_id": clean_client_id,
+    }
+    if scopes and scopes.strip():
+        form_data["scope"] = scopes.strip()
+    if client_secret and client_secret.strip():
+        form_data["client_secret"] = client_secret.strip()
+
+    try:
+        with httpx.Client(
+            timeout=timeout_seconds,
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
+            resp = client.post(
+                clean_token_ep,
+                data=form_data,
+                headers={"Accept": "application/json"},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("OIDC refresh token network failure (%s)", type(exc).__name__)
+        raise OIDCAuthenticationError(
+            "Unable to refresh session with identity provider"
+        ) from exc
+
+    if resp.status_code != 200:
+        logger.warning("OIDC token refresh rejected with HTTP %s", resp.status_code)
+        raise OIDCAuthenticationError(
+            f"Identity provider rejected refresh token (HTTP {resp.status_code})"
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        logger.warning("OIDC token refresh parse failed exc=%s", type(exc).__name__)
+        raise OIDCAuthenticationError(
+            "Identity provider returned invalid token refresh response"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        logger.warning("OIDC token refresh payload invalid")
+        raise OIDCAuthenticationError("Identity provider refresh payload is invalid")
+
+    access_token = payload.get("access_token")
+    if not isinstance(access_token, str) or not access_token.strip():
+        logger.warning("OIDC refresh response missing access_token")
+        raise OIDCAuthenticationError(
+            "Identity provider refresh response did not include an access_token"
+        )
+
+    raw_exp = payload.get("expires_in")
+    expires_in: int | None = None
+    if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp > 0:
+        expires_in = raw_exp
+    elif isinstance(raw_exp, str) and raw_exp.strip().isdigit():
+        candidate_exp = int(raw_exp.strip())
+        if candidate_exp > 0:
+            expires_in = candidate_exp
+
+    raw_id_token = payload.get("id_token")
+    id_token = raw_id_token.strip() if isinstance(raw_id_token, str) and raw_id_token.strip() else None
+
+    raw_rt = payload.get("refresh_token")
+    rotated_refresh = (
+        raw_rt.strip()
+        if isinstance(raw_rt, str) and raw_rt.strip()
+        else clean_refresh
+    )
+
+    return OIDCTokenSet(
+        access_token=access_token.strip(),
+        token_type=str(payload.get("token_type") or "Bearer"),
+        expires_in=expires_in,
+        id_token=id_token,
+        refresh_token=rotated_refresh,
     )
 
 
