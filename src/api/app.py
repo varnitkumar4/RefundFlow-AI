@@ -615,6 +615,8 @@ def create_app(
     trusted_proxy_ips: Sequence[str] | str | None = None,
     require_https_proxy: bool | None = None,
     max_request_body_bytes: int | None = None,
+    max_evidence_file_bytes: int | None = None,
+    max_evidence_files_per_refund: int | None = None,
     expose_api_docs: bool | None = None,
     rate_limiter: RateLimiterProtocol | None = None,
     rate_limit_enabled: bool | None = None,
@@ -678,6 +680,25 @@ def create_app(
     )
     if resolved_max_body_bytes < 1024 or resolved_max_body_bytes > 52_428_800:
         raise ValueError("MAX_REQUEST_BODY_BYTES must be between 1024 and 52428800 bytes")
+
+    resolved_max_evidence_file_bytes = int(
+        max_evidence_file_bytes
+        if max_evidence_file_bytes is not None
+        else (_get_env_or_setting("MAX_EVIDENCE_FILE_BYTES") or settings.MAX_EVIDENCE_FILE_BYTES)
+    )
+    if resolved_max_evidence_file_bytes < 1 or resolved_max_evidence_file_bytes > 5_242_880:
+        raise ValueError("MAX_EVIDENCE_FILE_BYTES must be between 1 and 5242880 bytes")
+
+    resolved_max_evidence_files_per_refund = int(
+        max_evidence_files_per_refund
+        if max_evidence_files_per_refund is not None
+        else (
+            _get_env_or_setting("MAX_EVIDENCE_FILES_PER_REFUND")
+            or settings.MAX_EVIDENCE_FILES_PER_REFUND
+        )
+    )
+    if resolved_max_evidence_files_per_refund < 1 or resolved_max_evidence_files_per_refund > 5:
+        raise ValueError("MAX_EVIDENCE_FILES_PER_REFUND must be between 1 and 5")
 
     explicit_docs = _parse_bool_env_or_setting("EXPOSE_API_DOCS", expose_api_docs)
     if resolved_app_env == "production" and explicit_docs is True:
@@ -997,6 +1018,8 @@ def create_app(
         fastapi_app.state.trusted_proxy_networks = resolved_trusted_proxy_networks
         fastapi_app.state.require_https_proxy = resolved_require_https_proxy
         fastapi_app.state.max_request_body_bytes = resolved_max_body_bytes
+        fastapi_app.state.max_evidence_file_bytes = resolved_max_evidence_file_bytes
+        fastapi_app.state.max_evidence_files_per_refund = resolved_max_evidence_files_per_refund
         fastapi_app.state.rate_limiter = resolved_rate_limiter
         fastapi_app.state.chroma_persist_directory = resolved_persist_dir
         fastapi_app.state.chroma_collection_name = resolved_collection

@@ -343,6 +343,8 @@ class Settings(BaseSettings):
     TRUSTED_PROXY_IPS: str = ""
     REQUIRE_HTTPS_PROXY: bool = False
     MAX_REQUEST_BODY_BYTES: int = 8_388_608
+    MAX_EVIDENCE_FILE_BYTES: int = 5_242_880
+    MAX_EVIDENCE_FILES_PER_REFUND: int = 5
     EXPOSE_API_DOCS: bool | None = None
     RATE_LIMIT_ENABLED: bool = False
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 60
@@ -430,6 +432,10 @@ class Settings(BaseSettings):
         parse_trusted_proxy_networks(self.TRUSTED_PROXY_IPS)
         if self.MAX_REQUEST_BODY_BYTES < 1024 or self.MAX_REQUEST_BODY_BYTES > 52_428_800:
             raise ValueError("MAX_REQUEST_BODY_BYTES must be between 1024 and 52428800 bytes")
+        if self.MAX_EVIDENCE_FILE_BYTES < 1 or self.MAX_EVIDENCE_FILE_BYTES > 5_242_880:
+            raise ValueError("MAX_EVIDENCE_FILE_BYTES must be between 1 and 5242880 bytes")
+        if self.MAX_EVIDENCE_FILES_PER_REFUND < 1 or self.MAX_EVIDENCE_FILES_PER_REFUND > 5:
+            raise ValueError("MAX_EVIDENCE_FILES_PER_REFUND must be between 1 and 5")
 
         if self.RATE_LIMIT_RETENTION_SECONDS < 60 or self.RATE_LIMIT_RETENTION_SECONDS > 604800:
             raise ValueError("RATE_LIMIT_RETENTION_SECONDS must be between 60 and 604800")

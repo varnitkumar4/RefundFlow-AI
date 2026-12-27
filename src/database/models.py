@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     UniqueConstraint,
@@ -870,6 +871,88 @@ class LoginActivityEvent(Base):
     )
 
     occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True,
+    )
+
+
+class EvidenceAttachment(Base):
+    """Persistent customer evidence attachment stored in PostgreSQL BYTEA with deferred binary column."""
+
+    __tablename__ = "evidence_attachments"
+
+    __table_args__ = (
+        CheckConstraint(
+            "size_bytes > 0 AND size_bytes <= 5242880",
+            name="ck_evidence_attachments_size_bytes",
+        ),
+        CheckConstraint(
+            "content_type IN ('image/png', 'image/jpeg', 'image/webp', 'application/pdf')",
+            name="ck_evidence_attachments_content_type",
+        ),
+        CheckConstraint(
+            "length(sha256_hash) = 64",
+            name="ck_evidence_attachments_sha256_len",
+        ),
+        UniqueConstraint(
+            "refund_id",
+            "sha256_hash",
+            name="uq_evidence_attachments_refund_sha256",
+        ),
+        Index(
+            "ix_evidence_attachments_refund_uploaded",
+            "refund_id",
+            "uploaded_at",
+        ),
+    )
+
+    attachment_id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True,
+    )
+
+    refund_id: Mapped[int] = mapped_column(
+        ForeignKey("refund_requests.refund_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.customer_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    filename: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    content_type: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+    )
+
+    size_bytes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+
+    sha256_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        index=True,
+    )
+
+    file_content: Mapped[bytes] = mapped_column(
+        LargeBinary,
+        nullable=False,
+        deferred=True,
+    )
+
+    uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,

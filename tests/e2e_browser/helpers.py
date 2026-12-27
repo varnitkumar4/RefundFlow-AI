@@ -145,8 +145,13 @@ def select_streamlit_option(page: Page, label_substring: str, option_text: str) 
     """Select an option inside a Streamlit `st.selectbox` reliably via ARIA combobox."""
     combo = page.get_by_role("combobox", name=label_substring).first
     expect(combo).to_be_visible(timeout=20000)
+    combo.scroll_into_view_if_needed()
     combo.click()
     option = page.get_by_role("option", name=option_text, exact=True).first
+    if not option.is_visible():
+        wait_streamlit_idle(page)
+        combo.scroll_into_view_if_needed()
+        combo.click()
     expect(option).to_be_visible(timeout=10000)
     option.click()
     wait_streamlit_idle(page)

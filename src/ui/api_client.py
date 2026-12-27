@@ -101,20 +101,20 @@ class ViraAPIClient:
             )
         return parsed
 
-    def _request_json(
+    def _execute_http_request(
         self,
         method: str,
         path: str,
         *,
         params: dict[str, Any] | None = None,
-        json_body: dict[str, Any] | None = None,
-    ) -> Any:
+        headers: dict[str, str] | None = None,
+        content: bytes | None = None,
+        files: dict[str, Any] | None = None,
+    ) -> httpx.Response:
         url = f"{self.base_url}{path}"
-        headers = self._build_headers()
-        content: bytes | None = None
-        if json_body is not None:
-            headers["Content-Type"] = "application/json"
-            content = json.dumps(json_body, default=_json_default).encode("utf-8")
+        req_headers = self._build_headers()
+        if headers:
+            req_headers.update(headers)
 
         cleaned_params = (
             {k: v for k, v in params.items() if v is not None}
@@ -131,9 +131,10 @@ class ViraAPIClient:
                 response = client.request(
                     method=method,
                     url=url,
-                    headers=headers,
+                    headers=req_headers,
                     params=cleaned_params,
                     content=content,
+                    files=files,
                 )
         except httpx.TimeoutException as exc:
             logger.warning("API request timed out (%s %s)", method, path)
@@ -155,8 +156,75 @@ class ViraAPIClient:
                 message="Could not reach the FastAPI backend. Ensure Uvicorn is running.",
             ) from exc
 
+        if response.status_code >= 400:
+            self._raise_parsed_api_error(method, path, response)
+        return response
+
+    def _raise_parsed_api_error(
+        self,
+        method: str,
+        path: str,
+        response: httpx.Response,
+    ) -> None:
         try:
             parsed = response.json()
+        except ValueError as exc:
+            logger.warning(
+                "Non-JSON API error response (%s %s -> status %s)",
+                method,
+                path,
+                response.status_code,
+            )
+            raise ViraAPIError(
+                status_code=response.status_code,
+                error_code="INVALID_JSON_RESPONSE",
+                message="Backend returned an invalid or non-JSON response.",
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise ViraAPIError(
+                status_code=response.status_code,
+                error_code="INVALID_JSON_RESPONSE",
+                message="Unexpected JSON payload shape returned by backend.",
+            )
+        err_code = str(parsed.get("error_code") or f"HTTP_{response.status_code}")
+        err_msg = str(
+            parsed.get("message")
+            or parsed.get("detail")
+            or f"API request failed with status {response.status_code}."
+        )
+        raw_details = parsed.get("details")
+        details = (
+            [str(d) for d in raw_details]
+            if isinstance(raw_details, list)
+            else []
+        )
+        raise ViraAPIError(
+            status_code=response.status_code,
+            error_code=err_code,
+            message=err_msg,
+            details=details,
+        )
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        headers: dict[str, str] = {}
+        content: bytes | None = None
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+            content = json.dumps(json_body, default=_json_default).encode("utf-8")
+
+        response = self._execute_http_request(
+            method, path, params=params, headers=headers, content=content
+        )
+        try:
+            return response.json()
         except ValueError as exc:
             logger.warning(
                 "Non-JSON API response (%s %s -> status %s)",
@@ -170,33 +238,49 @@ class ViraAPIClient:
                 message="Backend returned an invalid or non-JSON response.",
             ) from exc
 
-        if response.status_code >= 400:
-            if not isinstance(parsed, dict):
-                raise ViraAPIError(
-                    status_code=response.status_code,
-                    error_code="INVALID_JSON_RESPONSE",
-                    message="Unexpected JSON payload shape returned by backend.",
-                )
-            err_code = str(parsed.get("error_code") or f"HTTP_{response.status_code}")
-            err_msg = str(
-                parsed.get("message")
-                or parsed.get("detail")
-                or f"API request failed with status {response.status_code}."
-            )
-            raw_details = parsed.get("details")
-            details = (
-                [str(d) for d in raw_details]
-                if isinstance(raw_details, list)
-                else []
-            )
+    def _request_multipart_dict(
+        self,
+        method: str,
+        path: str,
+        *,
+        files: dict[str, Any],
+    ) -> dict[str, Any]:
+        response = self._execute_http_request(method, path, files=files)
+        try:
+            parsed = response.json()
+        except ValueError as exc:
             raise ViraAPIError(
                 status_code=response.status_code,
-                error_code=err_code,
-                message=err_msg,
-                details=details,
+                error_code="INVALID_JSON_RESPONSE",
+                message="Backend returned an invalid or non-JSON response.",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ViraAPIError(
+                status_code=response.status_code,
+                error_code="INVALID_JSON_RESPONSE",
+                message="Unexpected JSON payload shape returned by backend.",
             )
-
         return parsed
+
+    def _request_binary(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[bytes, str, str | None]:
+        response = self._execute_http_request(method, path, params=params)
+        content_type = (
+            (response.headers.get("content-type") or "application/octet-stream")
+            .split(";")[0]
+            .strip()
+        )
+        cd = response.headers.get("content-disposition") or ""
+        filename: str | None = None
+        if 'filename="' in cd:
+            after = cd.split('filename="', 1)[1]
+            filename = after.split('"', 1)[0].strip() or None
+        return response.content, content_type, filename
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/health")
@@ -237,6 +321,23 @@ class ViraAPIClient:
             "POST", f"/api/v1/refunds/{refund_id}/evidence", json_body=payload
         )
 
+    def upload_refund_evidence_file(
+        self,
+        refund_id: int,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        return self._request_multipart_dict(
+            "POST",
+            f"/api/v1/refunds/{refund_id}/evidence/files",
+            files={"file": (filename, content, content_type)},
+        )
+
+    def list_refund_evidence_files(self, refund_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/refunds/{refund_id}/evidence/files")
+
     # Human Reviewer APIs
     def list_reviews(
         self,
@@ -261,6 +362,22 @@ class ViraAPIClient:
 
     def get_review_detail(self, approval_id: int) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/reviews/{approval_id}")
+
+    def list_review_evidence_files(self, approval_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/reviews/{approval_id}/evidence")
+
+    def download_review_evidence_file(
+        self,
+        approval_id: int,
+        attachment_id: int,
+        *,
+        disposition: str = "attachment",
+    ) -> tuple[bytes, str, str | None]:
+        return self._request_binary(
+            "GET",
+            f"/api/v1/reviews/{approval_id}/evidence/{attachment_id}/content",
+            params={"disposition": disposition},
+        )
 
     def claim_review(self, approval_id: int) -> dict[str, Any]:
         return self._request("POST", f"/api/v1/reviews/{approval_id}/claim")

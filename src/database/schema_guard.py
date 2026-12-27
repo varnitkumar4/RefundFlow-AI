@@ -22,6 +22,7 @@ REQUIRED_APPLICATION_TABLES: frozenset[str] = frozenset(
         "api_rate_limits",
         "audit_logs",
         "customers",
+        "evidence_attachments",
         "human_approvals",
         "login_activity_events",
         "notifications",

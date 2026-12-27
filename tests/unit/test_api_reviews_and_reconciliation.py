@@ -161,6 +161,10 @@ def test_review_queue_pagination_filtering_assignment_isolation_and_privacy(monk
 
     monkeypatch.setattr("src.api.routes.reviews.get_payment_attempts_by_refund_id", lambda _db, _rid: [])
     monkeypatch.setattr(
+        "src.api.routes.reviews.list_evidence_attachment_metadata",
+        lambda _db, *, refund_id: [],
+    )
+    monkeypatch.setattr(
         "src.api.routes.reviews.get_approval_by_id",
         lambda _db, aid: ap_queue if aid == 11 else (ap_bob if aid == 12 else None),
     )

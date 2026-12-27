@@ -956,3 +956,77 @@ def test_resolve_authenticated_session_logs_out_cleanly_on_refresh_failure_and_t
     assert caller3 is None and token3 is None
     assert state_ttl[ui_auth.SESSION_COOKIE_CLEAR_KEY] is True
     assert store3.get_session(handle_ttl) is None
+
+
+def test_api_client_evidence_multipart_upload_listing_and_binary_download():
+    seen_requests: list[tuple[str, str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query.decode("ascii") if request.url.query else None,
+                request.headers.get("Authorization"),
+            )
+        )
+        if request.method == "POST" and request.url.path == "/api/v1/refunds/42/evidence/files":
+            ctype = request.headers.get("Content-Type", "")
+            assert ctype.startswith("multipart/form-data")
+            assert b"PNGDATA" in request.content
+            return httpx.Response(
+                201,
+                json={
+                    "attachment_id": 7,
+                    "refund_id": 42,
+                    "customer_id": 5,
+                    "filename": "photo.png",
+                    "content_type": "image/png",
+                    "size_bytes": 15,
+                    "sha256_hash": "a" * 64,
+                    "uploaded_at": "2026-12-28T00:00:00Z",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/refunds/42/evidence/files":
+            return httpx.Response(
+                200,
+                json={"refund_id": 42, "attachments": [], "total": 0, "max_files_per_refund": 5},
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/reviews/9/evidence":
+            return httpx.Response(
+                200,
+                json={"refund_id": 42, "attachments": [{"attachment_id": 7}], "total": 1, "max_files_per_refund": 5},
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/reviews/9/evidence/7/content":
+            return httpx.Response(
+                200,
+                content=b"\x89PNG\r\n\x1a\nRAW",
+                headers={
+                    "Content-Type": "image/png",
+                    "Content-Disposition": 'inline; filename="photo.png"',
+                },
+            )
+        return httpx.Response(
+            403,
+            json={"error_code": "REVIEWER_ASSIGNMENT_MISMATCH", "message": "Forbidden"},
+        )
+
+    client = _mock_client(handler, token="secret-tok-ev")
+    uploaded = client.upload_refund_evidence_file(
+        42, filename="photo.png", content=b"PNGDATA", content_type="image/png"
+    )
+    assert uploaded["attachment_id"] == 7
+    assert client.list_refund_evidence_files(42)["max_files_per_refund"] == 5
+    assert client.list_review_evidence_files(9)["total"] == 1
+
+    raw_bytes, mime, fname = client.download_review_evidence_file(9, 7, disposition="inline")
+    assert raw_bytes == b"\x89PNG\r\n\x1a\nRAW"
+    assert mime == "image/png"
+    assert fname == "photo.png"
+
+    with pytest.raises(ViraAPIError) as exc_dl:
+        client.download_review_evidence_file(9, 999)
+    assert exc_dl.value.status_code == 403
+    assert exc_dl.value.error_code == "REVIEWER_ASSIGNMENT_MISMATCH"
+    assert "secret-tok-ev" not in str(exc_dl.value)
+    assert all(auth == "Bearer secret-tok-ev" for _, _, _, auth in seen_requests)

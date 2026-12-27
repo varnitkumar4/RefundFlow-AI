@@ -113,6 +113,32 @@ class EvidenceSubmissionAPIRequest(BaseModel):
     refund_reason: str | None = Field(default=None, min_length=3, max_length=500)
 
 
+class EvidenceAttachmentMetadataResponse(BaseModel):
+    """Sanitized metadata for a persisted evidence attachment (excludes binary BYTEA bytes)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: int
+    refund_id: int
+    customer_id: int
+    filename: str
+    content_type: str
+    size_bytes: int
+    sha256_hash: str
+    uploaded_at: datetime
+
+
+class EvidenceAttachmentListResponse(BaseModel):
+    """Authenticated customer evidence attachment list for an owned refund."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    refund_id: int
+    attachments: list[EvidenceAttachmentMetadataResponse] = Field(default_factory=list)
+    total: int = Field(ge=0)
+    max_files_per_refund: int = Field(ge=1, le=5)
+
+
 class RefundWorkflowResponse(BaseModel):
     """Sanitized customer-facing refund workflow response (no private fraud or reviewer notes)."""
 
@@ -277,8 +303,10 @@ class ReviewDetailResponse(BaseModel):
     thread_id: str | None = None
     checkpoint_available: bool = False
     interrupted: bool | None = None
+    paused_at_human_review: bool | None = None
     workflow_status: str | None = None
     review_context: ReviewContextSummary | None = None
+    evidence_attachments: list[EvidenceAttachmentMetadataResponse] = Field(default_factory=list)
     can_auto_approve: Literal[False] = False
     can_execute_refund: Literal[False] = False
 

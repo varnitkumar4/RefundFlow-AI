@@ -434,6 +434,7 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
 
         # Populated login_activity_events MUST block downgrade of f6a7b8c9d0e1 fail-closed
         _run_alembic("upgrade", "head")
+        _run_alembic("downgrade", "f6a7b8c9d0e1")
         with mig_engine.begin() as conn:
             conn.execute(
                 text(
@@ -460,6 +461,38 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
             assert int(row_cnt or 0) == 1
             ver4 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
             assert ver4 == "f6a7b8c9d0e1"
+
+        # Populated evidence_attachments MUST block downgrade of a7b8c9d0e1f2 fail-closed
+        _run_alembic("upgrade", "head")
+        with mig_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO evidence_attachments "
+                    "(refund_id, customer_id, filename, content_type, size_bytes, sha256_hash, file_content) "
+                    "VALUES (1, 1, 'receipt.png', 'image/png', 24, "
+                    "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+                    "decode('89504e470d0a1a0a', 'hex'))"
+                )
+            )
+        proc_bad_ev = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc_bad_ev.returncode != 0
+        assert "Refusing unsafe downgrade of a7b8c9d0e1f2" in proc_bad_ev.stdout
+        with mig_engine.connect() as conn:
+            ev_cnt = conn.execute(
+                text("SELECT COUNT(*) FROM evidence_attachments")
+            ).scalar()
+            assert int(ev_cnt or 0) == 1
+            ver5 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver5 == "a7b8c9d0e1f2"
     finally:
         if mig_engine is not None:
             mig_engine.dispose()

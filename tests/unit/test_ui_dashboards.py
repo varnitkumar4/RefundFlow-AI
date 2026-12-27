@@ -829,3 +829,95 @@ def test_operations_login_activity_dashboard_filters_pagination_and_empty_state(
     assert ("Recent Active Users (24h)", 2) in captured["metrics"]
     assert ("Logouts / Expiries", 2) in captured["metrics"]
     assert any("No login activity records" in msg for msg in captured["infos"])
+
+
+def test_evidence_ui_upload_helpers_and_reviewer_evidence_guards():
+    from src.ui.pages.customer_portal import upload_evidence_files_one_by_one
+    from src.ui.pages.reviewer_dashboard import (
+        format_evidence_attachment_rows,
+        format_evidence_file_size,
+    )
+
+    assert format_evidence_file_size(512) == "512 B"
+    assert format_evidence_file_size(2048) == "2.0 KB"
+    assert format_evidence_file_size(2 * 1024 * 1024) == "2.00 MB"
+
+    rows = format_evidence_attachment_rows(
+        [
+            {
+                "attachment_id": 3,
+                "filename": "crack.png",
+                "content_type": "image/png",
+                "size_bytes": 4096,
+                "uploaded_at": "2026-12-28T00:00:00Z",
+                "sha256_hash": "abcdef1234567890" * 4,
+            }
+        ]
+    )
+    assert rows == [
+        {
+            "Attachment ID": 3,
+            "Filename": "crack.png",
+            "Content Type": "image/png",
+            "Size": "4.0 KB",
+            "Uploaded (UTC)": "2026-12-28T00:00:00Z",
+            "SHA-256": "abcdef123456",
+        }
+    ]
+
+    # Reviewer cannot submit decision while awaiting customer evidence or paused elsewhere
+    awaiting_ev_detail = {
+        "approval_id": 1,
+        "is_claimed": True,
+        "is_assigned_to_caller": True,
+        "decision": "need_evidence",
+        "refund_status": "awaiting_evidence",
+        "workflow_status": "awaiting_customer_evidence",
+        "paused_at_human_review": False,
+    }
+    assert can_decide_review(awaiting_ev_detail) is False
+
+    resumed_detail = {
+        "approval_id": 1,
+        "is_claimed": True,
+        "is_assigned_to_caller": True,
+        "decision": "need_evidence",
+        "refund_status": "pending_approval",
+        "workflow_status": "awaiting_human_approval",
+        "paused_at_human_review": True,
+    }
+    assert can_decide_review(resumed_detail) is True
+
+    # Max 5 files validated + reads binary bytes cleanly
+    too_many = [
+        SimpleNamespace(name=f"img_{i}.png", size=10, getvalue=lambda i=i: f"BYTES-{i}".encode())
+        for i in range(6)
+    ]
+    accepted, errs = validate_evidence_files(
+        too_many,
+        max_file_bytes=5 * 1024 * 1024,
+        allowed_extensions=(".png", ".jpg", ".jpeg", ".webp", ".pdf"),
+        max_files=5,
+    )
+    assert len(accepted) == 5
+    assert accepted[0]["bytes"] == b"BYTES-0"
+    assert len(errs) == 1 and "At most 5" in errs[0]
+
+    # One-by-one uploader distinguishes uploaded, duplicate 409, and hard errors
+    def upload_handler(request: httpx.Request) -> httpx.Response:
+        if b"BYTES-0" in request.content:
+            return httpx.Response(
+                201,
+                json={"attachment_id": 1, "filename": "img_0.png", "content_type": "image/png", "size_bytes": 7},
+            )
+        if b"BYTES-1" in request.content:
+            return httpx.Response(409, json={"error_code": "DUPLICATE_EVIDENCE_FILE", "message": "Duplicate"})
+        return httpx.Response(400, json={"error_code": "INVALID_FILE_SIGNATURE", "message": "Corrupt signature"})
+
+    up_client = ViraAPIClient(base_url="http://api.local", token="t-cust", transport=httpx.MockTransport(upload_handler))
+    uploaded, dups, up_errs = upload_evidence_files_one_by_one(
+        up_client, refund_id=10, validated_files=accepted[:3]
+    )
+    assert len(uploaded) == 1
+    assert len(dups) == 1
+    assert len(up_errs) == 1 and "INVALID_FILE_SIGNATURE" in up_errs[0]

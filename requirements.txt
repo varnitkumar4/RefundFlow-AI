@@ -28,6 +28,7 @@ email-validator==2.4.0
 # API and Webhook
 fastapi==0.168.1
 uvicorn==0.57.0
+python-multipart==0.0.34
 PyJWT[crypto]==2.15.1
 cryptography==51.0.1
 

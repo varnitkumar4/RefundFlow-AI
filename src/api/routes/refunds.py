@@ -5,7 +5,7 @@ import json
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Path, Request, UploadFile
 from fastapi.responses import JSONResponse
 import psycopg
 from pydantic import ValidationError
@@ -29,6 +29,8 @@ from src.api.schemas import (
     CustomerOrderListResponse,
     CustomerOrderPaymentItem,
     CustomerPaymentAttemptSummary,
+    EvidenceAttachmentListResponse,
+    EvidenceAttachmentMetadataResponse,
     EvidenceSubmissionAPIRequest,
     RefundDetailResponse,
     RefundStatusResponse,
@@ -39,6 +41,16 @@ from src.api.schemas import (
 from src.api.thread_store import WorkflowThreadStoreProtocol
 from src.database.crud.audit import get_audit_logs_by_refund_id
 from src.database.crud.customer import is_demo_payment_transaction
+from src.database.crud.evidence import (
+    DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND,
+    UPLOADABLE_REFUND_STATUSES,
+    DuplicateEvidenceAttachmentError,
+    EvidenceAttachmentLimitExceededError,
+    EvidenceRefundNotFoundError,
+    InvalidEvidenceStateError,
+    create_evidence_attachment,
+    list_evidence_attachment_metadata,
+)
 from src.database.crud.order import get_order_by_id, get_orders_by_customer_id
 from src.database.crud.payment import get_payment_by_id, get_payment_by_provider_payment_id
 from src.database.crud.payment_attempt import (
@@ -58,6 +70,11 @@ from src.graph.refund_workflow import resume_evidence_collection, run_refund_wor
 from src.graph.workflow_state import RefundWorkflowRequest
 from src.services.approval_service import verify_authorized_approval
 from src.services.audit_service import record_audit_event
+from src.services.evidence_files import (
+    DEFAULT_MAX_EVIDENCE_FILE_BYTES,
+    EvidenceValidationError,
+    validate_evidence_file,
+)
 from src.services.manual_reconciliation import (
     EVENT_GATEWAY_OUTCOME_VERIFIED,
     EVENT_RECONCILIATION_APPROVED,
@@ -1639,3 +1656,152 @@ def submit_refund_evidence(
     )
     http_status = 202 if response_payload.interrupted else 200
     return JSONResponse(status_code=http_status, content=response_payload.model_dump(mode="json"))
+
+
+def _resolve_evidence_upload_limits(request: Request) -> tuple[int, int]:
+    raw_bytes = getattr(
+        request.app.state, "max_evidence_file_bytes", DEFAULT_MAX_EVIDENCE_FILE_BYTES
+    )
+    raw_count = getattr(
+        request.app.state, "max_evidence_files_per_refund", DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND
+    )
+    max_file_bytes = max(1, min(int(raw_bytes), DEFAULT_MAX_EVIDENCE_FILE_BYTES))
+    max_files = max(1, min(int(raw_count), DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND))
+    return max_file_bytes, max_files
+
+
+def _evidence_meta_to_response(meta: Any) -> EvidenceAttachmentMetadataResponse:
+    return EvidenceAttachmentMetadataResponse(
+        attachment_id=meta.attachment_id,
+        refund_id=meta.refund_id,
+        customer_id=meta.customer_id,
+        filename=meta.filename,
+        content_type=meta.content_type,
+        size_bytes=meta.size_bytes,
+        sha256_hash=meta.sha256_hash,
+        uploaded_at=meta.uploaded_at,
+    )
+
+
+@router.post(
+    "/refunds/{refund_id}/evidence/files",
+    status_code=201,
+    response_model=EvidenceAttachmentMetadataResponse,
+    responses={
+        201: {"model": EvidenceAttachmentMetadataResponse},
+        400: {"model": APIErrorResponse},
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        404: {"model": APIErrorResponse},
+        409: {"model": APIErrorResponse},
+        413: {"model": APIErrorResponse},
+    },
+)
+def upload_refund_evidence_file(
+    request: Request,
+    refund_id: int = Path(gt=0),
+    file: UploadFile = File(...),
+    caller: AuthenticatedCaller = Depends(require_customer_caller),
+    db: Session = Depends(get_db),
+) -> EvidenceAttachmentMetadataResponse:
+    """Persist one validated customer evidence attachment for an owned non-final refund."""
+    assert caller.customer_id is not None
+    max_file_bytes, max_files_per_refund = _resolve_evidence_upload_limits(request)
+
+    try:
+        refund = _load_owned_refund_or_raise(db, refund_id, caller)
+        if (refund.refund_status or "").strip().lower() not in UPLOADABLE_REFUND_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=_error_detail(
+                    "INVALID_WORKFLOW_STATE",
+                    f"Evidence uploads are not permitted when refund {refund_id} is in status '{refund.refund_status}'.",
+                ),
+            )
+
+        raw_bytes = file.file.read(max_file_bytes + 1)
+    finally:
+        try:
+            file.file.close()
+        except Exception:
+            pass
+
+    if len(raw_bytes) > max_file_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=_error_detail(
+                "FILE_TOO_LARGE",
+                f"Evidence file exceeds maximum allowed size ({max_file_bytes} bytes).",
+            ),
+        )
+
+    try:
+        validated_file = validate_evidence_file(
+            filename=file.filename or "",
+            content=raw_bytes,
+            max_bytes=max_file_bytes,
+        )
+    except EvidenceValidationError as exc:
+        http_code = 413 if exc.error_code == "FILE_TOO_LARGE" else 400
+        raise HTTPException(
+            status_code=http_code,
+            detail=_error_detail(exc.error_code, str(exc)),
+        ) from exc
+
+    try:
+        stored = create_evidence_attachment(
+            db,
+            refund_id=refund_id,
+            customer_id=caller.customer_id,
+            validated_file=validated_file,
+            max_files_per_refund=max_files_per_refund,
+        )
+    except EvidenceRefundNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=_error_detail("REFUND_NOT_FOUND", str(exc)),
+        ) from exc
+    except InvalidEvidenceStateError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail("INVALID_WORKFLOW_STATE", str(exc)),
+        ) from exc
+    except DuplicateEvidenceAttachmentError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail("DUPLICATE_EVIDENCE_FILE", str(exc)),
+        ) from exc
+    except EvidenceAttachmentLimitExceededError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail("EVIDENCE_ATTACHMENT_LIMIT_EXCEEDED", str(exc)),
+        ) from exc
+
+    return _evidence_meta_to_response(stored)
+
+
+@router.get(
+    "/refunds/{refund_id}/evidence/files",
+    response_model=EvidenceAttachmentListResponse,
+    responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        404: {"model": APIErrorResponse},
+    },
+)
+def list_refund_evidence_files(
+    request: Request,
+    refund_id: int = Path(gt=0),
+    caller: AuthenticatedCaller = Depends(require_customer_caller),
+    db: Session = Depends(get_db),
+) -> EvidenceAttachmentListResponse:
+    """List persisted evidence attachment metadata for an owned refund (never loads BYTEA)."""
+    _load_owned_refund_or_raise(db, refund_id, caller)
+    _, max_files_per_refund = _resolve_evidence_upload_limits(request)
+    items = list_evidence_attachment_metadata(db, refund_id=refund_id)
+    return EvidenceAttachmentListResponse(
+        refund_id=refund_id,
+        attachments=[_evidence_meta_to_response(item) for item in items],
+        total=len(items),
+        max_files_per_refund=max_files_per_refund,
+    )

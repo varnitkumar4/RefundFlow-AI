@@ -21,6 +21,37 @@ from src.ui.components import (
 )
 
 
+_PREVIEWABLE_IMAGE_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp"}
+)
+
+
+def format_evidence_file_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def format_evidence_attachment_rows(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build reviewer-safe table rows for stored evidence metadata (never fetches binary bytes)."""
+    rows: list[dict[str, Any]] = []
+    for item in attachments:
+        size_val = int(item.get("size_bytes") or 0)
+        rows.append(
+            {
+                "Attachment ID": item.get("attachment_id"),
+                "Filename": item.get("filename"),
+                "Content Type": item.get("content_type"),
+                "Size": format_evidence_file_size(size_val),
+                "Uploaded (UTC)": str(item.get("uploaded_at") or ""),
+                "SHA-256": str(item.get("sha256_hash") or "")[:12],
+            }
+        )
+    return rows
+
+
 def can_claim_review(review_item: dict[str, Any]) -> bool:
     return (
         not bool(review_item.get("is_claimed"))
@@ -29,11 +60,19 @@ def can_claim_review(review_item: dict[str, Any]) -> bool:
 
 
 def can_decide_review(review_item: dict[str, Any]) -> bool:
-    return (
-        bool(review_item.get("is_claimed"))
-        and bool(review_item.get("is_assigned_to_caller"))
-        and str(review_item.get("decision") or "").lower() in {"pending", "need_evidence"}
-    )
+    if not bool(review_item.get("is_claimed")) or not bool(
+        review_item.get("is_assigned_to_caller")
+    ):
+        return False
+    if str(review_item.get("decision") or "").lower() not in {"pending", "need_evidence"}:
+        return False
+    refund_status = str(review_item.get("refund_status") or "").lower()
+    workflow_status = str(review_item.get("workflow_status") or "").lower()
+    if refund_status == "awaiting_evidence" or workflow_status == "awaiting_customer_evidence":
+        return False
+    if review_item.get("paused_at_human_review") is False:
+        return False
+    return True
 
 
 def validate_review_decision_inputs(
@@ -219,6 +258,103 @@ def render_reviewer_dashboard(
         st.markdown("**Payment Attempt History**")
         st.dataframe(attempts, use_container_width=True, hide_index=True)
 
+    st.subheader("Uploaded Customer Evidence")
+    attachments = detail.get("evidence_attachments") or []
+    if not attachments:
+        st.info("No customer evidence files have been uploaded for this refund.")
+    else:
+        st.dataframe(
+            format_evidence_attachment_rows(attachments),
+            use_container_width=True,
+            hide_index=True,
+        )
+        if not detail.get("is_assigned_to_caller"):
+            if not detail.get("is_claimed"):
+                st.info("Claim this queued approval to preview or download evidence files.")
+            else:
+                st.warning(
+                    "Evidence file downloads are restricted to the assigned human reviewer."
+                )
+        else:
+            for item in attachments:
+                att_id = int(item["attachment_id"])
+                filename = str(item.get("filename") or f"attachment_{att_id}")
+                ctype = str(item.get("content_type") or "application/octet-stream")
+                size_label = format_evidence_file_size(int(item.get("size_bytes") or 0))
+                sha_short = str(item.get("sha256_hash") or "")[:12]
+                uploaded_at = str(item.get("uploaded_at") or "")
+                cache_key = f"rev_ev_bytes_{int(selected_approval_id)}_{att_id}"
+
+                with st.container():
+                    st.markdown(
+                        f"**{filename}** · `{ctype}` · {size_label} · Uploaded `{uploaded_at}` · SHA-256 `{sha_short}`"
+                    )
+                    col_prev, col_dl = st.columns(2)
+                    is_image = ctype in _PREVIEWABLE_IMAGE_TYPES
+                    if is_image:
+                        with col_prev:
+                            if st.button(
+                                f"Preview Image ({filename})",
+                                key=f"rev_ev_prev_{selected_approval_id}_{att_id}",
+                                use_container_width=True,
+                            ):
+                                with st.spinner(f"Loading authenticated preview for {filename}..."):
+                                    try:
+                                        raw_b, media_t, _ = client.download_review_evidence_file(
+                                            int(selected_approval_id),
+                                            att_id,
+                                            disposition="inline",
+                                        )
+                                        st.session_state[cache_key] = (raw_b, media_t, filename)
+                                    except ViraAPIError as exc:
+                                        if exc.is_unauthorized:
+                                            raise
+                                        render_api_error(exc)
+                    with col_dl:
+                        cached_file = st.session_state.get(cache_key)
+                        if cached_file is None:
+                            if st.button(
+                                f"Fetch File ({filename})",
+                                key=f"rev_ev_fetch_{selected_approval_id}_{att_id}",
+                                use_container_width=True,
+                            ):
+                                with st.spinner(f"Downloading authenticated file {filename}..."):
+                                    try:
+                                        raw_b, media_t, dl_name = client.download_review_evidence_file(
+                                            int(selected_approval_id),
+                                            att_id,
+                                            disposition="attachment",
+                                        )
+                                        st.session_state[cache_key] = (
+                                            raw_b,
+                                            media_t,
+                                            dl_name or filename,
+                                        )
+                                    except ViraAPIError as exc:
+                                        if exc.is_unauthorized:
+                                            raise
+                                        render_api_error(exc)
+
+                    cached_after = st.session_state.get(cache_key)
+                    if isinstance(cached_after, tuple) and len(cached_after) == 3:
+                        cached_bytes, cached_mime, cached_name = cached_after
+                        if is_image:
+                            try:
+                                st.image(cached_bytes, caption=cached_name)
+                            except Exception:
+                                st.warning(
+                                    f"Inline image preview unavailable for '{cached_name}'; "
+                                    "use Download below to inspect the file safely."
+                                )
+                        st.download_button(
+                            label=f"Download {cached_name}",
+                            data=cached_bytes,
+                            file_name=cached_name,
+                            mime=cached_mime,
+                            key=f"rev_ev_dl_btn_{selected_approval_id}_{att_id}",
+                            use_container_width=True,
+                        )
+
     st.divider()
     col_claim, col_decide = st.columns([1, 2])
 
@@ -356,10 +492,18 @@ def render_reviewer_dashboard(
                             st.rerun()
         elif not detail.get("is_claimed"):
             st.warning("Claim this queued approval before submitting a decision.")
+        elif (
+            str(detail.get("refund_status") or "").lower() == "awaiting_evidence"
+            or str(detail.get("workflow_status") or "").lower() == "awaiting_customer_evidence"
+        ):
+            st.info(
+                "Awaiting customer evidence submission. Decision controls will unlock once the "
+                "customer submits evidence and the workflow returns to human review."
+            )
         else:
             st.info(
                 f"Decision cannot be submitted (current status: `{detail.get('decision')}`, "
-                f"assigned to `{detail.get('reviewer_id')}`)."
+                f"refund status: `{detail.get('refund_status')}`, assigned to `{detail.get('reviewer_id')}`)."
             )
 
         dec_res = get_action_result(dec_action_key)

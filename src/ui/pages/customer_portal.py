@@ -69,11 +69,24 @@ def validate_refund_submission_inputs(
     return payload
 
 
+def _read_uploaded_file_bytes(uploaded_file: Any) -> bytes | None:
+    if hasattr(uploaded_file, "getvalue") and callable(uploaded_file.getvalue):
+        raw = uploaded_file.getvalue()
+        return bytes(raw) if raw is not None else None
+    if hasattr(uploaded_file, "read") and callable(uploaded_file.read):
+        raw = uploaded_file.read()
+        if hasattr(uploaded_file, "seek") and callable(uploaded_file.seek):
+            uploaded_file.seek(0)
+        return bytes(raw) if raw is not None else None
+    return None
+
+
 def validate_evidence_files(
     files: list[Any],
     *,
     max_file_bytes: int,
     allowed_extensions: tuple[str, ...],
+    max_files: int = 5,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Validate selected uploaded files by extension and size without assuming content validity."""
     accepted: list[dict[str, Any]] = []
@@ -82,11 +95,12 @@ def validate_evidence_files(
 
     for f in files:
         raw_name = str(getattr(f, "name", "") or "").strip()
-        safe_name = Path(raw_name).name or "unnamed_file"
+        safe_name = Path(raw_name.replace("\\", "/")).name or "unnamed_file"
         ext = Path(safe_name).suffix.lower()
+        raw_bytes = _read_uploaded_file_bytes(f)
         size = getattr(f, "size", None)
-        if size is None and hasattr(f, "getvalue"):
-            size = len(f.getvalue())
+        if size is None and raw_bytes is not None:
+            size = len(raw_bytes)
         size_int = int(size or 0)
 
         if ext not in normalized_exts:
@@ -105,16 +119,64 @@ def validate_evidence_files(
             )
             continue
 
-        accepted.append(
-            {
-                "name": safe_name,
-                "extension": ext,
-                "size": size_int,
-                "is_image": ext in _IMAGE_EXTENSIONS,
-            }
-        )
+        if len(accepted) >= max_files:
+            errors.append(
+                f"At most {max_files} evidence files can be attached per refund; skipped '{safe_name}'."
+            )
+            continue
+
+        entry: dict[str, Any] = {
+            "name": safe_name,
+            "extension": ext,
+            "size": size_int,
+            "is_image": ext in _IMAGE_EXTENSIONS,
+        }
+        if raw_bytes is not None:
+            entry["bytes"] = raw_bytes
+            raw_type = getattr(f, "type", None)
+            if isinstance(raw_type, str) and raw_type.strip():
+                entry["mime"] = raw_type.strip()
+        accepted.append(entry)
 
     return accepted, errors
+
+
+def upload_evidence_files_one_by_one(
+    client: ViraAPIClient,
+    *,
+    refund_id: int,
+    validated_files: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Upload validated files individually via multipart API; return (uploaded, duplicates, errors)."""
+    uploaded: list[dict[str, Any]] = []
+    duplicates: list[str] = []
+    errors: list[str] = []
+
+    for item in validated_files:
+        raw_bytes = item.get("bytes")
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            errors.append(f"Could not read binary content for '{item.get('name', 'file')}'.")
+            continue
+        filename = str(item.get("name") or "evidence_file")
+        mime = str(item.get("mime") or "application/octet-stream")
+        try:
+            res = client.upload_refund_evidence_file(
+                refund_id,
+                filename=filename,
+                content=bytes(raw_bytes),
+                content_type=mime,
+            )
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            if exc.error_code == "DUPLICATE_EVIDENCE_FILE":
+                duplicates.append(f"'{filename}' is already attached to refund #{refund_id}.")
+            else:
+                errors.append(f"'{filename}': {exc.message} ({exc.error_code})")
+        else:
+            uploaded.append(res)
+
+    return uploaded, duplicates, errors
 
 
 def build_evidence_payload(
@@ -774,22 +836,62 @@ def render_customer_portal(
                         st.dataframe(notifications, use_container_width=True, hide_index=True)
 
     with tab_evidence:
-        st.subheader("Submit Additional Evidence")
+        st.subheader("Upload & Submit Customer Evidence")
         st.info(
-            "Uploading evidence files attaches structured metadata to your request for human review. "
-            "Files are **not** marked as verified solely by uploading (`image_contents_verified=False`)."
+            "Selected files (PNG, JPG/JPEG, WEBP, PDF up to 5 MB each, max 5 per refund) are stored "
+            "persistently for human reviewer inspection. Files are **not** marked as verified solely by "
+            "uploading (`image_contents_verified=False`)."
         )
         ev_action_key = "cust_submit_evidence"
-        with st.form("customer_evidence_form"):
+        upload_only_key = "cust_upload_evidence_files"
+
+        col_ev_id, col_ev_load = st.columns([2, 1])
+        with col_ev_id:
             ev_refund_id = st.number_input(
-                "Refund ID (must be awaiting_evidence)",
+                "Refund ID",
                 min_value=1,
                 step=1,
                 value=int(default_lookup),
                 key="cust_ev_refund_id",
             )
+        with col_ev_load:
+            st.markdown("<div style='height:1.75rem;'></div>", unsafe_allow_html=True)
+            if st.button("Load Uploaded Files", key="cust_load_ev_files_btn", use_container_width=True):
+                try:
+                    ev_list = client.list_refund_evidence_files(int(ev_refund_id))
+                    st.session_state[f"cust_ev_files_{int(ev_refund_id)}"] = ev_list
+                except ViraAPIError as exc:
+                    if exc.is_unauthorized:
+                        raise
+                    render_api_error(exc)
+
+        cached_ev_list = st.session_state.get(f"cust_ev_files_{int(ev_refund_id)}")
+        if isinstance(cached_ev_list, dict):
+            atts = cached_ev_list.get("attachments") or []
+            max_allowed = cached_ev_list.get("max_files_per_refund", 5)
+            st.caption(f"Stored Attachments for Refund #{int(ev_refund_id)}: {len(atts)} / {max_allowed}")
+            if atts:
+                st.dataframe(
+                    [
+                        {
+                            "ID": a.get("attachment_id"),
+                            "Filename": a.get("filename"),
+                            "Type": a.get("content_type"),
+                            "Bytes": a.get("size_bytes"),
+                            "SHA-256": str(a.get("sha256_hash") or "")[:12],
+                            "Uploaded (UTC)": str(a.get("uploaded_at") or ""),
+                        }
+                        for a in atts
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("No evidence files uploaded yet for this refund.")
+
+        with st.form("customer_evidence_form"):
             uploaded_files = st.file_uploader(
-                "Select Evidence Files (.png, .jpg, .jpeg, .webp, .pdf)",
+                "Select Evidence Files (.png, .jpg, .jpeg, .webp, .pdf — max 5 MB each, max 5 files)",
                 type=[ext.lstrip(".") for ext in config.allowed_evidence_extensions],
                 accept_multiple_files=True,
             )
@@ -803,14 +905,77 @@ def render_customer_portal(
 
             delivery_notes = st.text_input("Packaging / Delivery Notes (Optional)")
             ev_customer_message = st.text_area("Message to Reviewer (Optional)")
-            ev_submit_slot = st.empty()
-            submit_ev = ev_submit_slot.form_submit_button(
-                "Submit Evidence",
-                type="primary",
-                use_container_width=True,
-                key=get_action_key(ev_action_key),
-                disabled=is_action_busy(ev_action_key),
+
+            col_btn1, col_btn2 = st.columns(2)
+            with col_btn1:
+                upload_only_slot = st.empty()
+                upload_only_clicked = upload_only_slot.form_submit_button(
+                    "Upload Files Only",
+                    use_container_width=True,
+                    key=get_action_key(upload_only_key),
+                    disabled=is_action_busy(upload_only_key) or is_action_busy(ev_action_key),
+                )
+            with col_btn2:
+                ev_submit_slot = st.empty()
+                submit_ev = ev_submit_slot.form_submit_button(
+                    "Upload Files & Submit Evidence Review",
+                    type="primary",
+                    use_container_width=True,
+                    key=get_action_key(ev_action_key),
+                    disabled=is_action_busy(ev_action_key) or is_action_busy(upload_only_key),
+                )
+
+        if upload_only_clicked:
+            accepted, file_errors = validate_evidence_files(
+                list(uploaded_files or []),
+                max_file_bytes=config.max_evidence_file_bytes,
+                allowed_extensions=config.allowed_evidence_extensions,
             )
+            if file_errors:
+                for err in file_errors:
+                    st.error(err)
+            elif not accepted:
+                st.warning("Please choose at least one valid evidence file to upload.")
+            elif not try_begin_action(upload_only_key):
+                st.warning("File upload is already in progress. Please wait.")
+            else:
+                next_gen = bump_action_generation(upload_only_key)
+                upload_only_slot.form_submit_button(
+                    "Upload Files Only",
+                    use_container_width=True,
+                    key=f"{upload_only_key}_busy_{next_gen}",
+                    disabled=True,
+                )
+                try:
+                    with st.spinner("Uploading evidence files securely one by one..."):
+                        up_ok, up_dups, up_errs = upload_evidence_files_one_by_one(
+                            client,
+                            refund_id=int(ev_refund_id),
+                            validated_files=accepted,
+                        )
+                    for item in up_ok:
+                        st.success(
+                            f"Uploaded '{item.get('filename')}' ({item.get('content_type')}, {item.get('size_bytes')} bytes)."
+                        )
+                    for dup_msg in up_dups:
+                        st.warning(dup_msg)
+                    for err_msg in up_errs:
+                        st.error(err_msg)
+                    if up_ok:
+                        try:
+                            st.session_state[f"cust_ev_files_{int(ev_refund_id)}"] = (
+                                client.list_refund_evidence_files(int(ev_refund_id))
+                            )
+                        except ViraAPIError:
+                            pass
+                finally:
+                    finish_ui_action(upload_only_key)
+                    upload_only_slot.form_submit_button(
+                        "Upload Files Only",
+                        use_container_width=True,
+                        key=get_action_key(upload_only_key),
+                        disabled=False,
+                    )
 
         if submit_ev:
             accepted, file_errors = validate_evidence_files(
@@ -839,7 +1004,7 @@ def render_customer_portal(
                     else:
                         next_gen = bump_action_generation(ev_action_key)
                         ev_submit_slot.form_submit_button(
-                            "Submit Evidence",
+                            "Upload Files & Submit Evidence Review",
                             type="primary",
                             use_container_width=True,
                             key=f"{ev_action_key}_busy_{next_gen}",
@@ -847,9 +1012,25 @@ def render_customer_portal(
                         )
                         ev_res: dict[str, Any] | None = None
                         ev_exc: ViraAPIError | None = None
-                        with st.spinner("Submitting evidence for human review..."):
+                        up_errs: list[str] = []
+                        with st.spinner("Uploading files and submitting evidence for human review..."):
                             try:
-                                ev_res = client.submit_evidence(int(ev_refund_id), ev_payload)
+                                if accepted:
+                                    up_ok, up_dups, up_errs = upload_evidence_files_one_by_one(
+                                        client,
+                                        refund_id=int(ev_refund_id),
+                                        validated_files=accepted,
+                                    )
+                                    for item in up_ok:
+                                        st.success(
+                                            f"Uploaded '{item.get('filename')}' ({item.get('content_type')}, {item.get('size_bytes')} bytes)."
+                                        )
+                                    for dup_msg in up_dups:
+                                        st.warning(dup_msg)
+                                    for err_msg in up_errs:
+                                        st.error(err_msg)
+                                if not up_errs:
+                                    ev_res = client.submit_evidence(int(ev_refund_id), ev_payload)
                             except ViraAPIError as exc:
                                 if exc.is_unauthorized:
                                     raise
@@ -857,7 +1038,7 @@ def render_customer_portal(
                             finally:
                                 finish_ui_action(ev_action_key)
                                 ev_submit_slot.form_submit_button(
-                                    "Submit Evidence",
+                                    "Upload Files & Submit Evidence Review",
                                     type="primary",
                                     use_container_width=True,
                                     key=get_action_key(ev_action_key),
@@ -867,6 +1048,12 @@ def render_customer_portal(
                         if ev_exc is not None:
                             render_api_error(ev_exc)
                         elif ev_res is not None:
+                            try:
+                                st.session_state[f"cust_ev_files_{int(ev_refund_id)}"] = (
+                                    client.list_refund_evidence_files(int(ev_refund_id))
+                                )
+                            except ViraAPIError:
+                                pass
                             st.success("Evidence submitted successfully for human review.")
                             render_key_value_grid(
                                 [

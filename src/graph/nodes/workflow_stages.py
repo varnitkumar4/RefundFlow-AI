@@ -527,7 +527,7 @@ def make_calculate_eligibility_node(
                         else state.get("refund_status")
                     )
 
-                    if rec.evidence_status == "missing_evidence":
+                    if _should_request_customer_evidence(rec, aggregated) and elig_res.eligibility_status != "ineligible":
                         proc_res = RefundProcessingResult(
                             refund_id=existing_refund_id,
                             approval_id=state.get("human_approval_id"),
@@ -672,6 +672,30 @@ def make_calculate_eligibility_node(
     return calculate_eligibility_node
 
 
+def _should_request_customer_evidence(
+    rec: Any,
+    agg: Any,
+) -> bool:
+    high_or_unknown_fraud = rec.fraud_risk_level in {"high", "unknown"}
+    has_core_agent_incomplete = (
+        bool(agg.missing_agents or agg.failed_agents)
+        or (
+            agg.agent_results.get("policy_rag") is not None
+            and agg.agent_results["policy_rag"].status == "insufficient_evidence"
+        )
+        if agg is not None
+        else rec.incomplete_analysis
+    )
+    return (
+        (
+            rec.evidence_status == "missing_evidence"
+            or rec.evidence_recommended_action == "request_customer_evidence"
+        )
+        and not high_or_unknown_fraud
+        and not has_core_agent_incomplete
+    )
+
+
 def route_refund_node(state: RefundWorkflowState) -> dict[str, Any]:
     """Stage 4: Determine safe routing strictly from validated service + five-agent findings."""
 
@@ -773,14 +797,7 @@ def route_refund_node(state: RefundWorkflowState) -> dict[str, Any]:
             else rec.incomplete_analysis
         )
 
-        if (
-            (
-                rec.evidence_status == "missing_evidence"
-                or rec.evidence_recommended_action == "request_customer_evidence"
-            )
-            and not high_or_unknown_fraud
-            and not has_core_agent_incomplete
-        ):
+        if _should_request_customer_evidence(rec, agg):
             _observe_safely(lambda: metrics_registry.record_eligibility_outcome("request_customer_evidence"))
             return {
                 "routing_decision": "request_customer_evidence",

@@ -1,7 +1,9 @@
 import contextlib
+import re
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request
+from fastapi.responses import Response
 import psycopg
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -19,6 +21,8 @@ from src.api.schemas import (
     ClaimReviewAPIRequest,
     ClaimReviewResponse,
     CustomerPaymentAttemptSummary,
+    EvidenceAttachmentListResponse,
+    EvidenceAttachmentMetadataResponse,
     ReviewContextSummary,
     ReviewDecisionAPIRequest,
     ReviewDecisionResponse,
@@ -32,6 +36,11 @@ from src.database.crud.approval import (
     FINAL_APPROVAL_DECISIONS,
     ReviewerAuthorizer,
     get_approval_by_id,
+)
+from src.database.crud.evidence import (
+    DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND,
+    get_evidence_attachment_content,
+    list_evidence_attachment_metadata,
 )
 from src.database.crud.payment_attempt import get_payment_attempts_by_refund_id
 from src.database.crud.refund import get_refund_by_id
@@ -51,6 +60,80 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/reviews", tags=["reviews"])
+
+
+_INLINE_SAFE_IMAGE_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp"}
+)
+_HEADER_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_content_disposition_filename(filename: str) -> str:
+    cleaned = _HEADER_FILENAME_SAFE_RE.sub("_", (filename or "").strip()).strip("._-")
+    return (cleaned or "evidence_file")[:255]
+
+
+def _evidence_meta_to_response(meta: Any) -> EvidenceAttachmentMetadataResponse:
+    return EvidenceAttachmentMetadataResponse(
+        attachment_id=meta.attachment_id,
+        refund_id=meta.refund_id,
+        customer_id=meta.customer_id,
+        filename=meta.filename,
+        content_type=meta.content_type,
+        size_bytes=meta.size_bytes,
+        sha256_hash=meta.sha256_hash,
+        uploaded_at=meta.uploaded_at,
+    )
+
+
+def _resolve_accessible_approval_for_evidence(
+    *,
+    db: Session,
+    approval_id: int,
+    reviewer_id: str,
+    authorizer: ReviewerAuthorizer | None,
+    require_assigned_to_caller: bool,
+) -> HumanApproval:
+    approval = get_approval_by_id(db, approval_id)
+    if approval is None:
+        raise HTTPException(
+            status_code=404,
+            detail=_error_detail("APPROVAL_NOT_FOUND", f"Approval {approval_id} not found."),
+        )
+
+    _verify_reviewer_or_403(
+        db=db,
+        reviewer_id=reviewer_id,
+        authorizer=authorizer,
+        refund_id=approval.refund_id,
+    )
+
+    if require_assigned_to_caller:
+        if approval.reviewer_id == DEFAULT_REVIEW_QUEUE_ID:
+            raise HTTPException(
+                status_code=409,
+                detail=_error_detail(
+                    "APPROVAL_NOT_CLAIMED",
+                    "Queued approval must be claimed by an authorized reviewer before accessing evidence files.",
+                ),
+            )
+        if approval.reviewer_id != reviewer_id:
+            raise HTTPException(
+                status_code=403,
+                detail=_error_detail(
+                    "REVIEWER_ASSIGNMENT_MISMATCH",
+                    "This approval is assigned to a different human reviewer.",
+                ),
+            )
+    elif approval.reviewer_id not in {DEFAULT_REVIEW_QUEUE_ID, reviewer_id}:
+        raise HTTPException(
+            status_code=403,
+            detail=_error_detail(
+                "REVIEWER_ASSIGNMENT_MISMATCH",
+                "This approval is assigned to a different human reviewer.",
+            ),
+        )
+    return approval
 
 
 def _error_detail(
@@ -332,8 +415,14 @@ def get_review_detail(
         )
 
     attempts = get_payment_attempts_by_refund_id(db, refund.refund_id)
-    thread_id, state_values, cp_available, interrupted, _ = _inspect_workflow_state(
+    evidence_items = list_evidence_attachment_metadata(db, refund_id=refund.refund_id)
+    thread_id, state_values, cp_available, interrupted, next_nodes = _inspect_workflow_state(
         workflow, thread_store, refund.refund_id
+    )
+    paused_at_human_review = (
+        bool(cp_available and interrupted and (not next_nodes or "human_review_node" in next_nodes))
+        if cp_available
+        else None
     )
 
     return ReviewDetailResponse(
@@ -359,10 +448,117 @@ def get_review_detail(
         thread_id=thread_id,
         checkpoint_available=cp_available,
         interrupted=interrupted if cp_available else None,
+        paused_at_human_review=paused_at_human_review,
         workflow_status=state_values.get("workflow_status") if cp_available else None,
         review_context=_extract_review_context(state_values),
+        evidence_attachments=[_evidence_meta_to_response(item) for item in evidence_items],
         can_auto_approve=False,
         can_execute_refund=False,
+    )
+
+
+@router.get(
+    "/{approval_id}/evidence",
+    response_model=EvidenceAttachmentListResponse,
+    responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        404: {"model": APIErrorResponse},
+    },
+)
+def list_review_evidence(
+    request: Request,
+    approval_id: int = Path(gt=0),
+    caller: AuthenticatedCaller = Depends(require_human_reviewer_caller),
+    authorizer: ReviewerAuthorizer | None = Depends(get_reviewer_authorizer),
+    db: Session = Depends(get_db),
+) -> EvidenceAttachmentListResponse:
+    """Return metadata for evidence attachments linked to an accessible approval (never loads BYTEA)."""
+    assert caller.reviewer_id is not None
+    reviewer_id = caller.reviewer_id.strip()
+    approval = _resolve_accessible_approval_for_evidence(
+        db=db,
+        approval_id=approval_id,
+        reviewer_id=reviewer_id,
+        authorizer=authorizer,
+        require_assigned_to_caller=False,
+    )
+    items = list_evidence_attachment_metadata(db, refund_id=approval.refund_id)
+    max_files = int(
+        getattr(
+            request.app.state,
+            "max_evidence_files_per_refund",
+            DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND,
+        )
+    )
+    max_files = max(1, min(max_files, DEFAULT_MAX_EVIDENCE_FILES_PER_REFUND))
+    return EvidenceAttachmentListResponse(
+        refund_id=approval.refund_id,
+        attachments=[_evidence_meta_to_response(item) for item in items],
+        total=len(items),
+        max_files_per_refund=max_files,
+    )
+
+
+@router.get(
+    "/{approval_id}/evidence/{attachment_id}/content",
+    responses={
+        200: {"description": "Verified binary evidence attachment content"},
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        404: {"model": APIErrorResponse},
+        409: {"model": APIErrorResponse},
+    },
+)
+def download_review_evidence_content(
+    approval_id: int = Path(gt=0),
+    attachment_id: int = Path(gt=0),
+    disposition: Literal["attachment", "inline"] = Query(default="attachment"),
+    caller: AuthenticatedCaller = Depends(require_human_reviewer_caller),
+    authorizer: ReviewerAuthorizer | None = Depends(get_reviewer_authorizer),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Stream one authenticated attachment's BYTEA bytes strictly to the assigned human reviewer."""
+    assert caller.reviewer_id is not None
+    reviewer_id = caller.reviewer_id.strip()
+    approval = _resolve_accessible_approval_for_evidence(
+        db=db,
+        approval_id=approval_id,
+        reviewer_id=reviewer_id,
+        authorizer=authorizer,
+        require_assigned_to_caller=True,
+    )
+
+    attachment = get_evidence_attachment_content(
+        db,
+        refund_id=approval.refund_id,
+        attachment_id=attachment_id,
+    )
+    if attachment is None:
+        raise HTTPException(
+            status_code=404,
+            detail=_error_detail(
+                "EVIDENCE_ATTACHMENT_NOT_FOUND",
+                f"Evidence attachment {attachment_id} not found for approval {approval_id}.",
+            ),
+        )
+
+    safe_name = _safe_content_disposition_filename(attachment.filename)
+    use_inline = (
+        disposition == "inline"
+        and attachment.content_type in _INLINE_SAFE_IMAGE_TYPES
+    )
+    cd_mode = "inline" if use_inline else "attachment"
+
+    return Response(
+        content=attachment.file_content,
+        media_type=attachment.content_type,
+        headers={
+            "Content-Disposition": f'{cd_mode}; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
     )
 
 

@@ -23,6 +23,7 @@ from src.database.crud.payment import create_payment
 from src.database.models import (
     AuditLog,
     Customer,
+    EvidenceAttachment,
     HumanApproval,
     Notification,
     Order,
@@ -59,8 +60,8 @@ from tests.e2e_browser.helpers import (
 # Valid 1x1 transparent PNG bytes for realistic st.file_uploader E2E tests
 _TINY_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00\x00"
-    b"\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc````"
+    b"\x00\x00\x00\x05\x00\x01\xa5\xf6E@\x00\x00\x00\x00IEND\xaeB`\x82"
 )
 
 
@@ -72,6 +73,9 @@ def _cleanup_synthetic(customer_ids: list[int], order_ids: list[int]) -> None:
                 for r in db.query(RefundRequest).filter(RefundRequest.order_id.in_(order_ids)).all()
             ]
             if rids:
+                db.query(EvidenceAttachment).filter(
+                    EvidenceAttachment.refund_id.in_(rids)
+                ).delete(synchronize_session=False)
                 db.query(WorkflowThread).filter(WorkflowThread.refund_id.in_(rids)).delete(
                     synchronize_session=False
                 )
@@ -347,10 +351,10 @@ def test_browser_customer_evidence_reviewer_ops_and_rbac_flow(page: Page, tmp_pa
         # Upload .png evidence for Order 1 -> routes to pending_approval for Reviewer Dashboard
         page.get_by_role("tab", name="Submit Evidence").click()
         wait_streamlit_idle(page)
-        fill_number_input(page, "Refund ID (must be awaiting_evidence)", cust_a_r1)
+        fill_number_input(page, "Refund ID", cust_a_r1)
         page.locator('input[type="file"]').set_input_files(str(png_path))
         wait_streamlit_idle(page)
-        page.get_by_role("button", name="Submit Evidence").click()
+        page.get_by_role("button", name="Upload Files & Submit Evidence Review").click()
         wait_streamlit_idle(page)
         expect(page.get_by_text("Evidence submitted successfully for human review.")).to_be_visible(
             timeout=25000
@@ -394,6 +398,14 @@ def test_browser_customer_evidence_reviewer_ops_and_rbac_flow(page: Page, tmp_pa
         page.get_by_role("button", name="Claim Queued Approval").click()
         wait_streamlit_idle(page)
         expect(page.get_by_role("button", name="Submit Human Decision")).to_be_visible(timeout=15000)
+
+        # Verify persisted customer evidence metadata, preview, and download in Reviewer Dashboard
+        expect(page.get_by_role("heading", name="Uploaded Customer Evidence")).to_be_visible()
+        expect(page.get_by_text("damage_photo.png · image/png")).to_be_visible()
+        page.get_by_role("button", name="Preview Image (damage_photo.png)").click()
+        wait_streamlit_idle(page)
+        expect(page.get_by_role("button", name="Download damage_photo.png")).to_be_visible(timeout=15000)
+        expect(page.locator('[data-testid="stImage"] img')).to_be_visible(timeout=10000)
 
         select_streamlit_option(page, "Decision", "approved")
         page.get_by_label("Reviewer Comments (Optional / Audit Preserved)").fill(
@@ -495,10 +507,10 @@ def test_browser_finance_reconciliation_assign_note_escalate_resolve(page: Page,
 
         page.get_by_role("tab", name="Submit Evidence").click()
         wait_streamlit_idle(page)
-        fill_number_input(page, "Refund ID (must be awaiting_evidence)", refund_id)
+        fill_number_input(page, "Refund ID", refund_id)
         page.locator('input[type="file"]').set_input_files(str(png_path_2))
         wait_streamlit_idle(page)
-        page.get_by_role("button", name="Submit Evidence").click()
+        page.get_by_role("button", name="Upload Files & Submit Evidence Review").click()
         wait_streamlit_idle(page)
         expect(page.get_by_text("Evidence submitted successfully for human review.")).to_be_visible(
             timeout=25000

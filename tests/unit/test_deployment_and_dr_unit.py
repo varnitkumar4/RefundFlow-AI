@@ -111,6 +111,7 @@ def test_schema_guard_blocks_missing_tables_stale_alembic_and_startup_accepts_he
                 "api_rate_limits",
                 "audit_logs",
                 "customers",
+                "evidence_attachments",
                 "human_approvals",
                 "login_activity_events",
                 "notifications",

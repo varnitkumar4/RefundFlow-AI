@@ -218,6 +218,7 @@ def test_dependency_outage_503_and_app_rollback_compatibility(tmp_path):
                 "api_rate_limits",
                 "audit_logs",
                 "customers",
+                "evidence_attachments",
                 "human_approvals",
                 "login_activity_events",
                 "notifications",

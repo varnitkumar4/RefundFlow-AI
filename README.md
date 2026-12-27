@@ -196,6 +196,15 @@ In the Customer Portal (**Request a Refund**), customers no longer need to guess
 - Customers see a selector populated with their own orders, linked payments, payment status (`completed`, `pending`, etc.), existing refund notices, clear empty-state guidance when no orders exist, and explicit `[Demo Data]` badges for synthetic `DEMO_MODE` records.
 - Selected order and payment IDs prefill the refund submission form, while backend ownership checks, policy/fraud/evidence agents, and mandatory authorized human approval remain strictly enforced.
 
+### Persistent customer evidence storage
+
+VIRA AI stores uploaded customer evidence files durably in PostgreSQL `BYTEA` (`evidence_attachments`, Alembic revision `a7b8c9d0e1f2`)—with no Cloudflare R2, S3, or external object-storage dependency:
+
+- **Supported types & limits:** Accepts PNG, JPG/JPEG, WEBP, and PDF files up to `5 MB` per file (`MAX_EVIDENCE_FILE_BYTES = 5242880`) and at most `5` attachments per refund (`MAX_EVIDENCE_FILES_PER_REFUND = 5`), enforced atomically via `SELECT ... FOR UPDATE` and duplicate SHA-256 checks scoped per refund.
+- **Validation & safety:** Files are uploaded one at a time via `POST /api/v1/refunds/{refund_id}/evidence/files` with filename sanitization, magic-byte file-signature verification, and extension cross-checking. Uploading evidence attaches files for human inspection (`image_contents_verified=False`) and never auto-verifies image contents or auto-approves/executes refunds.
+- **Reviewer access & UI:** Authorized reviewers inspect uploaded attachment metadata (`ReviewDetailResponse` / `GET /api/v1/reviews/{approval_id}/evidence`) without loading `BYTEA` columns and fetch binary previews/downloads on demand via `GET /api/v1/reviews/{approval_id}/evidence/{attachment_id}/content` strictly after claiming the approval.
+- **Legacy note:** Evidence submissions created prior to migration `a7b8c9d0e1f2` recorded text metadata only; old binary files were never stored and are not recoverable.
+
 ## Run locally
 
 ### Prerequisites
@@ -363,7 +372,8 @@ RefundFlow-AI/
 
 - The current hosted demo uses mock payment and email behavior; it is not configured to issue real refunds.
 - Render Free services can sleep after inactivity, so cold starts may affect response times.
-- The hosted ChromaDB filesystem is not persistent across ephemeral service restarts unless separately configured with durable storage. Dynamic uploads or vectors may therefore need to be re-ingested.
+- The hosted ChromaDB filesystem is not persistent across ephemeral service restarts unless separately configured with durable storage, so policy chunks are re-indexed on boot; customer evidence attachments are stored persistently in PostgreSQL `BYTEA` (`evidence_attachments`, bounded to 5 files × 5 MB per refund to respect Neon free-tier storage limits).
+- Legacy evidence submissions prior to migration `a7b8c9d0e1f2` did not persist binary files and cannot be recovered retroactively.
 - The current Render and Neon regions are different, which can increase database latency.
 - Production use would require a reviewed payment-provider integration, reliable email delivery, durable vector/file storage, backups and recovery drills, monitoring and alerting, data-retention controls, and a completed security/release review.
 
