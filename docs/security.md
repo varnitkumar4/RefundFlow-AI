@@ -12,7 +12,7 @@ This document summarizes the security boundaries enforced across VIRA AI. Never 
   - Strictly enforces HTTPS on `OIDC_JWKS_URL` and `OIDC_ISSUER` when `APP_ENV=production` (`allow_localhost_http=True` only in explicit dev/test modes).
   - Restricts `OIDC_ALGORITHMS` to asymmetric algorithms (`RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `PS256`, `PS384`, `PS512`, `EdDSA`); `none` and `HS*` symmetric algorithms are rejected upfront (`401`).
   - Validates `iss`, `aud`, `exp`, `nbf`, and `sub` claims with bounded clock skew (`OIDC_CLOCK_SKEW_SECONDS <= 300`).
-  - Supports multiple explicitly mapped **privileged** roles on one account (`admin`, `human_reviewer`, `finance_reviewer`) with deterministic priority and per-endpoint guards, while strictly rejecting `customer` combined with any privileged role or mixed privilege claims (`customer_id` combined with `reviewer_id`, or `admin`-only tokens carrying `customer_id`/`reviewer_id`) with HTTP `403`.
+  - Supports multiple explicitly mapped **privileged** roles on one account (`admin`, `human_reviewer`, `finance_reviewer`) with deterministic priority and per-endpoint guards, while strictly rejecting `customer` combined with any privileged role or mixed privilege claims (`customer_id` combined with `reviewer_id`, or `admin`-only tokens carrying `customer_id`/`reviewer_id`) with HTTP `403`. Reference fail-closed Auth0 Post-Login Action: [`docs/auth0/post_login_action.js`](auth0/post_login_action.js).
 - **Dev Token Prohibition:** `DevTokenAuthenticator` (`VIRA_DEV_TOKENS_JSON`) is rejected at startup whenever `APP_ENV=production` or `AUTH_MODE=oidc`.
 
 ---
