@@ -310,3 +310,196 @@ def test_oidc_login_renders_clean_primary_cta_without_technical_jargon(monkeypat
     combined_copy = "\n".join(rendered_markdown)
     for forbidden in ("PKCE", "RBAC", "API Status", "Chroma", "PostgresSaver", "GET /api/v1"):
         assert forbidden not in combined_copy
+
+
+def test_customer_portal_order_selection_eligibility_and_empty_state(monkeypatch):
+    from src.ui.config import UIConfig
+    from src.ui.pages import customer_portal as cp
+
+    # 1. Helper formatting & eligibility messages
+    eligible_order = {
+        "order_id": 101,
+        "total_amount": "100.00",
+        "has_eligible_payment": True,
+        "eligibility_status": "eligible",
+        "eligibility_reason": "Eligible for refund",
+        "payments": [
+            {
+                "transaction_id": 501,
+                "order_id": 101,
+                "payment_amount": "100.00",
+                "currency": "INR",
+                "payment_status": "completed",
+                "payment_method": "card",
+                "eligible": True,
+                "eligibility_status": "eligible",
+                "eligibility_reason": "Eligible for refund",
+                "existing_refund_id": None,
+                "existing_refund_status": None,
+            }
+        ],
+    }
+    pending_order = {
+        "order_id": 102,
+        "total_amount": "50.00",
+        "has_eligible_payment": False,
+        "eligibility_status": "pending_payment",
+        "eligibility_reason": "Payment is still pending confirmation and cannot be refunded yet.",
+        "payments": [
+            {
+                "transaction_id": 502,
+                "order_id": 102,
+                "payment_amount": "50.00",
+                "currency": "INR",
+                "payment_status": "pending",
+                "payment_method": "upi",
+                "eligible": False,
+                "eligibility_status": "pending_payment",
+                "eligibility_reason": "Payment is still pending confirmation and cannot be refunded yet.",
+                "existing_refund_id": None,
+                "existing_refund_status": None,
+            }
+        ],
+    }
+    refunded_order = {
+        "order_id": 103,
+        "total_amount": "75.00",
+        "has_eligible_payment": False,
+        "eligibility_status": "already_refunded",
+        "eligibility_reason": "Refund request #19 is already pending_approval.",
+        "payments": [
+            {
+                "transaction_id": 503,
+                "order_id": 103,
+                "payment_amount": "75.00",
+                "currency": "USD",
+                "payment_status": "completed",
+                "payment_method": "card",
+                "eligible": False,
+                "eligibility_status": "already_refunded",
+                "eligibility_reason": "Refund request #19 is already pending_approval.",
+                "existing_refund_id": 19,
+                "existing_refund_status": "pending_approval",
+            }
+        ],
+    }
+
+    assert "Order #101" in cp.format_customer_order_option(eligible_order)
+    assert "Eligible" in cp.format_customer_order_option(eligible_order)
+    assert "Payment Pending" in cp.format_customer_order_option(pending_order)
+    assert "Existing Refund #19" in cp.format_customer_order_option(refunded_order)
+    assert "Transaction #501" in cp.format_customer_payment_option(eligible_order["payments"][0])
+
+    assert cp.summarize_customer_order_eligibility(eligible_order, eligible_order["payments"][0])[0] is True
+    assert cp.summarize_customer_order_eligibility(pending_order, pending_order["payments"][0])[:2] == (False, "info")
+    assert cp.summarize_customer_order_eligibility(refunded_order, refunded_order["payments"][0])[:2] == (False, "warning")
+    assert cp.summarize_customer_order_eligibility({"eligibility_reason": "No payment"}, None)[0] is False
+
+    class _NoopCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _run_portal(orders_payload: dict[str, object], *, selected_idx: int | None = None):
+        state: dict[str, object] = {}
+        events: dict[str, object] = {
+            "markdown": [],
+            "number_inputs": [],
+            "text_inputs": [],
+            "warnings": [],
+            "infos": [],
+            "kv_grids": [],
+            "selectboxes": [],
+        }
+
+        monkeypatch.setattr(cp.st, "session_state", state)
+        monkeypatch.setattr(cp.st, "header", lambda *_a, **_kw: None)
+        monkeypatch.setattr(cp.st, "subheader", lambda *_a, **_kw: None)
+        monkeypatch.setattr(cp.st, "caption", lambda *_a, **_kw: None)
+        monkeypatch.setattr(cp.st, "tabs", lambda labels: [_NoopCtx() for _ in labels])
+        monkeypatch.setattr(cp.st, "columns", lambda spec: [_NoopCtx() for _ in (spec if isinstance(spec, list) else range(spec))])
+        monkeypatch.setattr(cp.st, "form", lambda *_a, **_kw: _NoopCtx())
+        monkeypatch.setattr(cp.st, "markdown", lambda body, **_kw: events["markdown"].append(str(body)))
+        monkeypatch.setattr(cp.st, "warning", lambda msg: events["warnings"].append(str(msg)))
+        monkeypatch.setattr(cp.st, "info", lambda msg: events["infos"].append(str(msg)))
+        monkeypatch.setattr(cp.st, "button", lambda *_a, **_kw: False)
+        monkeypatch.setattr(cp.st, "checkbox", lambda *_a, **kw: bool(kw.get("value", False)))
+        monkeypatch.setattr(cp.st, "file_uploader", lambda *_a, **_kw: [])
+        monkeypatch.setattr(cp.st, "text_area", lambda *_a, **_kw: "")
+        monkeypatch.setattr(cp.st, "form_submit_button", lambda *_a, **_kw: False)
+        monkeypatch.setattr(cp, "render_page_banner", lambda *_a, **_kw: None)
+        monkeypatch.setattr(cp, "render_key_value_grid", lambda items: events["kv_grids"].append(items))
+
+        def _fake_selectbox(label, options, index=0, **_kw):
+            events["selectboxes"].append((label, list(options), index))
+            return options[index] if selected_idx is None else selected_idx
+
+        def _fake_number_input(label, **kw):
+            events["number_inputs"].append((label, kw.get("value")))
+            return kw.get("value", 1)
+
+        def _fake_text_input(label, **kw):
+            events["text_inputs"].append((label, kw.get("value")))
+            return kw.get("value", "")
+
+        monkeypatch.setattr(cp.st, "selectbox", _fake_selectbox)
+        monkeypatch.setattr(cp.st, "number_input", _fake_number_input)
+        monkeypatch.setattr(cp.st, "text_input", _fake_text_input)
+
+        client = ViraAPIClient(
+            base_url="http://api.local",
+            token="tok",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=orders_payload)),
+        )
+        cp.render_customer_portal(
+            client=client,
+            caller={"caller_id": "google|cust2", "customer_id": 2},
+            config=UIConfig(),
+        )
+        return events
+
+    # 2. Empty state when customer has 0 orders -> no manual Order ID / Transaction ID guessing
+    empty_events = _run_portal({"customer_id": 2, "orders": [], "total": 0})
+    assert any("No Orders Found for Your Account" in m for m in empty_events["markdown"])
+    submit_num_labels = [lbl for lbl, _val in empty_events["number_inputs"]]
+    assert "Order ID" not in submit_num_labels
+    assert "Payment Transaction ID" not in submit_num_labels
+
+    # 3. Populated state defaults to first eligible order and auto-populates Order ID & Transaction ID
+    elig_events = _run_portal({"customer_id": 2, "orders": [pending_order, eligible_order, refunded_order], "total": 3})
+    assert elig_events["selectboxes"][0] == ("Select Order", [0, 1, 2], 1)
+    assert ("Order ID", 101) in elig_events["number_inputs"]
+    assert ("Payment Transaction ID", 501) in elig_events["number_inputs"]
+    assert ("Requested Refund Amount", "100.00") in elig_events["text_inputs"]
+
+    # 4. Pending and already-refunded orders display clear status messages
+    pend_events = _run_portal({"customer_id": 2, "orders": [pending_order], "total": 1}, selected_idx=0)
+    assert any("pending" in msg.lower() for msg in pend_events["infos"])
+
+    ref_events = _run_portal({"customer_id": 2, "orders": [refunded_order], "total": 1}, selected_idx=0)
+    assert any("#19" in msg for msg in ref_events["warnings"])
+
+    # 5. Synthetic demo orders & payments display explicit [Demo Data] labels and metadata
+    demo_order = {
+        **eligible_order,
+        "order_id": 202,
+        "is_demo": True,
+        "demo_label": "Demo Data (Synthetic)",
+        "payments": [
+            {
+                **eligible_order["payments"][0],
+                "transaction_id": 602,
+                "order_id": 202,
+                "is_demo": True,
+                "demo_label": "Demo Data (Synthetic)",
+            }
+        ],
+    }
+    assert "[Demo Data]" in cp.format_customer_order_option(demo_order)
+    assert "[Demo Data]" in cp.format_customer_payment_option(demo_order["payments"][0])
+    assert "[Demo Data]" not in cp.format_customer_order_option(eligible_order)
+
+    demo_events = _run_portal({"customer_id": 2, "orders": [demo_order], "total": 1}, selected_idx=0)
+    assert ("Record Type", "Demo Data (Synthetic)") in demo_events["kv_grids"][0]

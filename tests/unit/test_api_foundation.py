@@ -609,3 +609,31 @@ def test_health_endpoint_statuses_and_sanitized_errors():
         r = client.get("/health")
         assert r.status_code == 503
         assert r.json()["status"] == "unhealthy"
+
+
+def test_customer_orders_endpoint_auth_and_rejects_customer_id_param():
+    auth = DevTokenAuthenticator(
+        {
+            "cust-1": AuthenticatedCaller(caller_id="cust-1", role="customer", customer_id=101, is_dev_auth=True),
+            "cust-no-id": AuthenticatedCaller(caller_id="cust-no-id", role="customer", customer_id=None, is_dev_auth=True),
+            "rev-1": AuthenticatedCaller(caller_id="rev-1", role="human_reviewer", reviewer_id="alice", is_dev_auth=True),
+            "fin-1": AuthenticatedCaller(caller_id="fin-1", role="finance_reviewer", reviewer_id="fin_bob", is_dev_auth=True),
+            "adm-1": AuthenticatedCaller(caller_id="adm-1", role="admin", is_dev_auth=True),
+        }
+    )
+    app = _make_unit_app(authenticator=auth)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/orders").status_code == 401
+        for bad_tok in ("cust-no-id", "rev-1", "fin-1", "adm-1"):
+            assert (
+                client.get("/api/v1/orders", headers={"Authorization": f"Bearer {bad_tok}"}).status_code
+                == 403
+            )
+
+        r_tampered = client.get(
+            "/api/v1/orders?customer_id=202",
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        assert r_tampered.status_code == 422
+        assert r_tampered.json()["error_code"] == "VALIDATION_ERROR"

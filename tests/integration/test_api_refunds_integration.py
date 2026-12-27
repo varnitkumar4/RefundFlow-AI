@@ -456,3 +456,166 @@ def test_api_evidence_pause_resume_and_signed_webhook_integration(db, tmp_path):
             assert len(get_refunds_by_order_id(db, order_wh.order_id)) == 1
     finally:
         _cleanup(db, created_customers, created_orders)
+
+
+def test_api_customer_orders_ownership_eligibility_and_empty_state_integration(db, tmp_path):
+    from src.database.crud.refund import create_refund
+    from src.schemas.refund import RefundRequestCreate
+
+    persist_dir, col, provider = _setup_indexed_chroma(tmp_path)
+    created_customers: list[int] = []
+    created_orders: list[int] = []
+
+    try:
+        cust_a = create_customer(
+            db,
+            CustomerCreate(name="Orders Cust A", email=f"orders.a.{uuid.uuid4().hex[:6]}@example.com"),
+        )
+        cust_b = create_customer(
+            db,
+            CustomerCreate(name="Orders Cust B", email=f"orders.b.{uuid.uuid4().hex[:6]}@example.com"),
+        )
+        cust_empty = create_customer(
+            db,
+            CustomerCreate(name="Orders Cust Empty", email=f"orders.empty.{uuid.uuid4().hex[:6]}@example.com"),
+        )
+        created_customers.extend([cust_a.customer_id, cust_b.customer_id, cust_empty.customer_id])
+
+        ord_elig = create_order(db, OrderCreate(customer_id=cust_a.customer_id, total_amount=Decimal("100.00")))
+        ord_pend = create_order(db, OrderCreate(customer_id=cust_a.customer_id, total_amount=Decimal("50.00")))
+        ord_fail = create_order(db, OrderCreate(customer_id=cust_a.customer_id, total_amount=Decimal("75.00")))
+        ord_ref = create_order(db, OrderCreate(customer_id=cust_a.customer_id, total_amount=Decimal("40.00")))
+        ord_b = create_order(db, OrderCreate(customer_id=cust_b.customer_id, total_amount=Decimal("90.00")))
+        created_orders.extend(
+            [ord_elig.order_id, ord_pend.order_id, ord_fail.order_id, ord_ref.order_id, ord_b.order_id]
+        )
+
+        pay_elig = create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=ord_elig.order_id,
+                payment_amount=Decimal("100.00"),
+                currency="INR",
+                payment_status="completed",
+                payment_method="card",
+            ),
+        )
+        create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=ord_pend.order_id,
+                payment_amount=Decimal("50.00"),
+                currency="INR",
+                payment_status="pending",
+                payment_method="upi",
+            ),
+        )
+        create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=ord_fail.order_id,
+                payment_amount=Decimal("75.00"),
+                currency="USD",
+                payment_status="failed",
+                payment_method="card",
+            ),
+        )
+        pay_ref = create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=ord_ref.order_id,
+                payment_amount=Decimal("40.00"),
+                currency="INR",
+                payment_status="completed",
+                payment_method="card",
+            ),
+        )
+        pay_b = create_payment(
+            db,
+            PaymentTransactionCreate(
+                order_id=ord_b.order_id,
+                payment_amount=Decimal("90.00"),
+                currency="INR",
+                payment_status="completed",
+                payment_method="card",
+            ),
+        )
+        active_refund = create_refund(
+            db,
+            RefundRequestCreate(
+                order_id=ord_ref.order_id,
+                transaction_id=pay_ref.transaction_id,
+                refund_amount=Decimal("40.00"),
+                refund_reason="Damaged packaging on arrival",
+            ),
+        )
+        db.commit()
+
+        auth = DevTokenAuthenticator(
+            {
+                "tok-a": AuthenticatedCaller(caller_id="cust-a", role="customer", customer_id=cust_a.customer_id, is_dev_auth=True),
+                "tok-b": AuthenticatedCaller(caller_id="cust-b", role="customer", customer_id=cust_b.customer_id, is_dev_auth=True),
+                "tok-empty": AuthenticatedCaller(caller_id="cust-empty", role="customer", customer_id=cust_empty.customer_id, is_dev_auth=True),
+            }
+        )
+        app = create_app(
+            session_factory=SessionLocal,
+            persist_directory=persist_dir,
+            collection_name=col,
+            embedding_provider=provider,
+            min_similarity=0.2,
+            auto_index_policies=False,
+            authenticator=auth,
+            checkpointer_backend="postgres",
+            rate_limit_enabled=False,
+        )
+
+        with TestClient(app) as client:
+            r_empty = client.get("/api/v1/orders", headers={"Authorization": "Bearer tok-empty"})
+            assert r_empty.status_code == 200
+            assert r_empty.json() == {
+                "customer_id": cust_empty.customer_id,
+                "orders": [],
+                "total": 0,
+            }
+
+            r_a = client.get("/api/v1/orders", headers={"Authorization": "Bearer tok-a"})
+            assert r_a.status_code == 200
+            body_a = r_a.json()
+            assert body_a["customer_id"] == cust_a.customer_id
+            assert body_a["total"] == 4
+            by_order = {o["order_id"]: o for o in body_a["orders"]}
+            assert ord_b.order_id not in by_order
+
+            assert by_order[ord_elig.order_id]["has_eligible_payment"] is True
+            assert by_order[ord_elig.order_id]["eligibility_status"] == "eligible"
+            assert by_order[ord_elig.order_id]["payments"][0]["transaction_id"] == pay_elig.transaction_id
+            assert by_order[ord_elig.order_id]["payments"][0]["currency"] == "INR"
+
+            assert by_order[ord_pend.order_id]["has_eligible_payment"] is False
+            assert by_order[ord_pend.order_id]["eligibility_status"] == "pending_payment"
+
+            assert by_order[ord_fail.order_id]["has_eligible_payment"] is False
+            assert by_order[ord_fail.order_id]["eligibility_status"] == "ineligible_payment_status"
+
+            assert by_order[ord_ref.order_id]["has_eligible_payment"] is False
+            assert by_order[ord_ref.order_id]["eligibility_status"] == "already_refunded"
+            assert by_order[ord_ref.order_id]["payments"][0]["existing_refund_id"] == active_refund.refund_id
+
+            # Attempting to override customer_id via query string is rejected
+            assert (
+                client.get(
+                    f"/api/v1/orders?customer_id={cust_b.customer_id}",
+                    headers={"Authorization": "Bearer tok-a"},
+                ).status_code
+                == 422
+            )
+
+            # Customer B sees only Customer B's order
+            r_b = client.get("/api/v1/orders", headers={"Authorization": "Bearer tok-b"})
+            assert r_b.status_code == 200
+            assert r_b.json()["total"] == 1
+            assert r_b.json()["orders"][0]["order_id"] == ord_b.order_id
+            assert r_b.json()["orders"][0]["payments"][0]["transaction_id"] == pay_b.transaction_id
+    finally:
+        _cleanup(db, created_customers, created_orders)

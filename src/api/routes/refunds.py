@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 import hashlib
 import json
 import time
@@ -24,6 +25,9 @@ from src.api.dependencies import (
 from src.api.schemas import (
     APIErrorResponse,
     CustomerNotificationSummary,
+    CustomerOrderItem,
+    CustomerOrderListResponse,
+    CustomerOrderPaymentItem,
     CustomerPaymentAttemptSummary,
     EvidenceSubmissionAPIRequest,
     RefundDetailResponse,
@@ -34,7 +38,8 @@ from src.api.schemas import (
 )
 from src.api.thread_store import WorkflowThreadStoreProtocol
 from src.database.crud.audit import get_audit_logs_by_refund_id
-from src.database.crud.order import get_order_by_id
+from src.database.crud.customer import is_demo_payment_transaction
+from src.database.crud.order import get_order_by_id, get_orders_by_customer_id
 from src.database.crud.payment import get_payment_by_id, get_payment_by_provider_payment_id
 from src.database.crud.payment_attempt import (
     get_payment_attempts_by_refund_id,
@@ -43,6 +48,7 @@ from src.database.crud.payment_attempt import (
 from src.database.crud.refund import get_refund_by_id
 from src.database.models import (
     PaymentAttempt,
+    PaymentTransaction,
     ReconciliationCase,
     RefundRequest,
     WebhookEventRecord,
@@ -59,6 +65,7 @@ from src.services.manual_reconciliation import (
 )
 from src.services.notification_service import get_notifications_by_refund_id
 from src.services.order_verification import verify_order
+from src.services.payment_verification import ELIGIBLE_PAYMENT_STATUSES
 from src.services.payment_gateway import (
     EVENT_PAYMENT_EXECUTION_FAILED,
     EVENT_PAYMENT_EXECUTION_SUCCEEDED,
@@ -488,6 +495,199 @@ def _ingest_refund_request(
     )
     http_status = 202 if response_payload.interrupted else 200
     return JSONResponse(status_code=http_status, content=response_payload.model_dump(mode="json"))
+
+
+_PENDING_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {"pending", "processing", "authorized", "created", "initiated"}
+)
+
+
+def _evaluate_payment_refund_eligibility(
+    *,
+    order: Any,
+    payment: PaymentTransaction,
+    refunds: list[RefundRequest],
+) -> tuple[bool, str, str, int | None, str | None]:
+    """Evaluate customer-facing refund eligibility using authoritative payment & refund rules."""
+    active_refund = next(
+        (r for r in refunds if (r.refund_status or "").strip().lower() != "rejected"),
+        None,
+    )
+    if active_refund is not None:
+        return (
+            False,
+            "already_refunded",
+            f"Refund request #{active_refund.refund_id} is already {active_refund.refund_status}.",
+            active_refund.refund_id,
+            active_refund.refund_status,
+        )
+
+    latest_rejected = refunds[-1] if refunds else None
+    latest_id = latest_rejected.refund_id if latest_rejected is not None else None
+    latest_status = latest_rejected.refund_status if latest_rejected is not None else None
+
+    normalized_status = (payment.payment_status or "").strip().lower()
+    if normalized_status in _PENDING_PAYMENT_STATUSES:
+        return (
+            False,
+            "pending_payment",
+            "Payment is still pending confirmation and cannot be refunded yet.",
+            latest_id,
+            latest_status,
+        )
+    if normalized_status not in ELIGIBLE_PAYMENT_STATUSES:
+        return (
+            False,
+            "ineligible_payment_status",
+            f"Payment status '{payment.payment_status}' is not eligible for a refund.",
+            latest_id,
+            latest_status,
+        )
+
+    if payment.payment_amount <= Decimal("0") or payment.payment_amount > order.total_amount:
+        return (
+            False,
+            "ineligible_amount",
+            "Payment amount is outside the eligible refund range for this order.",
+            latest_id,
+            latest_status,
+        )
+
+    return (
+        True,
+        "eligible",
+        "Eligible for refund",
+        latest_id,
+        latest_status,
+    )
+
+
+@router.get(
+    "/orders",
+    response_model=CustomerOrderListResponse,
+    responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        422: {"model": APIErrorResponse},
+    },
+)
+def list_customer_orders(
+    request: Request,
+    caller: AuthenticatedCaller = Depends(require_customer_caller),
+    db: Session = Depends(get_db),
+) -> CustomerOrderListResponse:
+    """List authenticated customer's orders and linked payment transactions."""
+    if "customer_id" in request.query_params:
+        raise HTTPException(
+            status_code=422,
+            detail=_error_detail(
+                "VALIDATION_ERROR",
+                "customer_id parameter is not accepted; identity is resolved from your authenticated session.",
+            ),
+        )
+
+    assert caller.customer_id is not None
+    orders = get_orders_by_customer_id(db, caller.customer_id)
+    if not orders:
+        return CustomerOrderListResponse(
+            customer_id=caller.customer_id,
+            orders=[],
+            total=0,
+        )
+
+    order_ids = [o.order_id for o in orders]
+    payments = (
+        db.query(PaymentTransaction)
+        .filter(PaymentTransaction.order_id.in_(order_ids))
+        .order_by(PaymentTransaction.transaction_id)
+        .all()
+    )
+    refunds = (
+        db.query(RefundRequest)
+        .filter(RefundRequest.order_id.in_(order_ids))
+        .order_by(RefundRequest.refund_id)
+        .all()
+    )
+
+    payments_by_order: dict[int, list[PaymentTransaction]] = {}
+    for pay in payments:
+        payments_by_order.setdefault(pay.order_id, []).append(pay)
+
+    refunds_by_txn: dict[int, list[RefundRequest]] = {}
+    for ref in refunds:
+        refunds_by_txn.setdefault(ref.transaction_id, []).append(ref)
+
+    status_priority = {
+        "already_refunded": 0,
+        "pending_payment": 1,
+        "ineligible_payment_status": 2,
+        "ineligible_amount": 3,
+    }
+    order_items: list[CustomerOrderItem] = []
+    for order in orders:
+        order_txns = payments_by_order.get(order.order_id, [])
+        payment_items: list[CustomerOrderPaymentItem] = []
+        for txn in order_txns:
+            eligible, e_status, e_reason, ex_rid, ex_rstatus = (
+                _evaluate_payment_refund_eligibility(
+                    order=order,
+                    payment=txn,
+                    refunds=refunds_by_txn.get(txn.transaction_id, []),
+                )
+            )
+            txn_is_demo = is_demo_payment_transaction(txn)
+            payment_items.append(
+                CustomerOrderPaymentItem(
+                    transaction_id=txn.transaction_id,
+                    order_id=order.order_id,
+                    payment_amount=txn.payment_amount,
+                    currency=txn.currency,
+                    payment_status=txn.payment_status,
+                    payment_method=txn.payment_method,
+                    eligible=eligible,
+                    eligibility_status=e_status,  # type: ignore[arg-type]
+                    eligibility_reason=e_reason,
+                    existing_refund_id=ex_rid,
+                    existing_refund_status=ex_rstatus,
+                    is_demo=txn_is_demo,
+                    demo_label="Demo Data (Synthetic)" if txn_is_demo else None,
+                )
+            )
+
+        has_eligible = any(item.eligible for item in payment_items)
+        order_is_demo = bool(payment_items) and all(item.is_demo for item in payment_items)
+        if not payment_items:
+            order_status = "no_payment"
+            order_reason = "No payment transaction has been recorded for this order yet."
+        elif has_eligible:
+            order_status = "eligible"
+            order_reason = "Eligible for refund"
+        else:
+            primary_item = min(
+                payment_items,
+                key=lambda p: status_priority.get(p.eligibility_status, 99),
+            )
+            order_status = primary_item.eligibility_status
+            order_reason = primary_item.eligibility_reason
+
+        order_items.append(
+            CustomerOrderItem(
+                order_id=order.order_id,
+                total_amount=order.total_amount,
+                has_eligible_payment=has_eligible,
+                eligibility_status=order_status,  # type: ignore[arg-type]
+                eligibility_reason=order_reason,
+                is_demo=order_is_demo,
+                demo_label="Demo Data (Synthetic)" if order_is_demo else None,
+                payments=payment_items,
+            )
+        )
+
+    return CustomerOrderListResponse(
+        customer_id=caller.customer_id,
+        orders=order_items,
+        total=len(order_items),
+    )
 
 
 def _load_owned_refund_or_raise(

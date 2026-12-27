@@ -243,6 +243,83 @@ def _build_customer_progress_steps(
     ]
 
 
+def format_customer_order_option(order_item: dict[str, Any]) -> str:
+    """Format a customer order option label clearly without guessing internal IDs."""
+    order_id = order_item.get("order_id")
+    payments = order_item.get("payments") or []
+    currency = ""
+    if payments and payments[0].get("currency"):
+        currency = f"{payments[0]['currency']} "
+    amount_str = f"{currency}{order_item.get('total_amount')}"
+    status = str(order_item.get("eligibility_status") or "").strip().lower()
+    if status == "eligible":
+        tag = "Eligible"
+    elif status == "pending_payment":
+        tag = "Payment Pending"
+    elif status == "already_refunded":
+        existing_id = payments[0].get("existing_refund_id") if payments else None
+        tag = f"Existing Refund #{existing_id}" if existing_id else "Already Refunded"
+    elif status == "no_payment":
+        tag = "No Payment"
+    else:
+        tag = "Ineligible"
+    demo_suffix = " [Demo Data]" if order_item.get("is_demo") else ""
+    return f"Order #{order_id} · {amount_str} · {tag}{demo_suffix}"
+
+
+def format_customer_payment_option(payment_item: dict[str, Any]) -> str:
+    """Format a linked payment transaction option label for selection."""
+    txn_id = payment_item.get("transaction_id")
+    currency = f"{payment_item['currency']} " if payment_item.get("currency") else ""
+    amt = f"{currency}{payment_item.get('payment_amount')}"
+    pay_status = str(payment_item.get("payment_status") or "unknown")
+    eligibility = "Eligible" if payment_item.get("eligible") else str(
+        payment_item.get("eligibility_status") or "ineligible"
+    ).replace("_", " ").title()
+    demo_suffix = " [Demo Data]" if payment_item.get("is_demo") else ""
+    return f"Transaction #{txn_id} · {amt} ({pay_status}) · {eligibility}{demo_suffix}"
+
+
+def summarize_customer_order_eligibility(
+    order_item: dict[str, Any],
+    payment_item: dict[str, Any] | None,
+) -> tuple[bool, str, str]:
+    """Return `(is_eligible, banner_level, banner_message)` for the selected order/payment."""
+    if payment_item is None:
+        return (
+            False,
+            "warning",
+            str(
+                order_item.get("eligibility_reason")
+                or "No payment transaction has been recorded for this order yet."
+            ),
+        )
+
+    is_eligible = bool(payment_item.get("eligible"))
+    e_status = str(payment_item.get("eligibility_status") or "").strip().lower()
+    reason = str(payment_item.get("eligibility_reason") or "").strip()
+
+    if is_eligible:
+        return (True, "success", reason or "Order and payment verified for refund submission.")
+    if e_status == "pending_payment":
+        return (
+            False,
+            "info",
+            reason or "Payment is still pending confirmation and cannot be refunded yet.",
+        )
+    if e_status == "already_refunded":
+        return (
+            False,
+            "warning",
+            reason or "An active or completed refund request already exists for this transaction.",
+        )
+    return (
+        False,
+        "warning",
+        reason or "This order payment is not eligible for a refund.",
+    )
+
+
 def render_customer_portal(
     *,
     client: ViraAPIClient,
@@ -263,59 +340,213 @@ def render_customer_portal(
 
     with tab_submit:
         col_form, col_info = st.columns([2.2, 1])
-        with col_form:
-            st.subheader("Request a Refund")
-            with st.form("customer_refund_submit_form"):
-                col1, col2, col3 = st.columns(3)
-                with col1:
-                    order_id = st.number_input("Order ID", min_value=1, step=1, value=1)
-                with col2:
-                    transaction_id = st.number_input(
-                        "Payment Transaction ID", min_value=1, step=1, value=1
-                    )
-                with col3:
-                    refund_amount = st.text_input("Requested Refund Amount", value="25.00")
-
-                refund_reason = st.text_area(
-                    "Refund Reason",
-                    placeholder="Describe the issue with your order...",
-                    max_chars=500,
-                )
-                customer_message = st.text_area(
-                    "Additional Message (Optional)",
-                    placeholder="Any helpful context for the reviewer...",
-                    max_chars=2000,
-                )
-                idem_nonce = str(st.session_state.get("_draft_idem_nonce") or "")
-                if not idem_nonce:
-                    idem_nonce = uuid.uuid4().hex[:8]
-                    st.session_state["_draft_idem_nonce"] = idem_nonce
-                default_idem = st.session_state.get("_draft_idem_key") or f"ui-{uuid.uuid4().hex[:12]}"
-                st.session_state["_draft_idem_key"] = default_idem
-                idempotency_key = st.text_input(
-                    "Idempotency Key (prevents duplicate submissions on retry)",
-                    value=default_idem,
-                    max_chars=128,
-                    key=f"cust_idem_key_{idem_nonce}",
-                )
-                submitted = st.form_submit_button(
-                    "Submit Refund Request", type="primary", use_container_width=True
-                )
-
         with col_info:
             st.markdown(
                 """
                 <div class="vira-card">
                     <div style="font-weight:600;margin-bottom:0.45rem;">How Review Works</div>
                     <div class="vira-muted" style="line-height:1.55;">
-                        1. Every refund request is verified against order ownership and payment status.<br>
-                        2. Five parallel AI agents check policy eligibility, duplicate risk, and evidence.<br>
+                        1. Select one of your verified orders and linked payments.<br>
+                        2. Five AI agents check policy eligibility, duplicate risk, and evidence.<br>
                         3. Approved refunds always require authorized human sign-off before settlement.
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
+
+        with col_form:
+            st.subheader("Request a Refund")
+            orders_load_error: ViraAPIError | None = None
+            orders_list: list[dict[str, Any]] = []
+            try:
+                orders_payload = client.list_customer_orders()
+                orders_list = list(orders_payload.get("orders") or [])
+            except ViraAPIError as exc:
+                orders_load_error = exc
+
+            submitted = False
+            order_id = 0
+            transaction_id = 0
+            refund_amount = "25.00"
+            refund_reason = ""
+            customer_message = ""
+            idempotency_key = ""
+
+            if orders_load_error is not None:
+                render_api_error(orders_load_error)
+            elif not orders_list:
+                st.markdown(
+                    """
+                    <div class="vira-card">
+                        <div style="font-size:1.02rem;font-weight:600;margin-bottom:0.35rem;">
+                            No Orders Found for Your Account
+                        </div>
+                        <div class="vira-muted" style="line-height:1.55;">
+                            You do not have any recorded orders yet. Once a completed order and
+                            payment transaction are linked to your account, they will appear here
+                            automatically so you can request a refund without typing IDs manually.
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            else:
+                order_indices = list(range(len(orders_list)))
+                default_order_idx = next(
+                    (idx for idx, item in enumerate(orders_list) if item.get("has_eligible_payment")),
+                    0,
+                )
+                selected_order_idx = st.selectbox(
+                    "Select Order",
+                    options=order_indices,
+                    index=default_order_idx,
+                    format_func=lambda idx: format_customer_order_option(orders_list[idx]),
+                    key="cust_selected_order_idx",
+                )
+                selected_order = orders_list[int(selected_order_idx)]
+                order_payments: list[dict[str, Any]] = list(selected_order.get("payments") or [])
+
+                selected_payment: dict[str, Any] | None = None
+                if len(order_payments) == 1:
+                    selected_payment = order_payments[0]
+                elif len(order_payments) > 1:
+                    pay_indices = list(range(len(order_payments)))
+                    default_pay_idx = next(
+                        (idx for idx, p in enumerate(order_payments) if p.get("eligible")),
+                        0,
+                    )
+                    selected_pay_idx = st.selectbox(
+                        "Select Payment Transaction",
+                        options=pay_indices,
+                        index=default_pay_idx,
+                        format_func=lambda idx: format_customer_payment_option(order_payments[idx]),
+                        key=f"cust_selected_pay_idx_{selected_order.get('order_id')}",
+                    )
+                    selected_payment = order_payments[int(selected_pay_idx)]
+
+                is_eligible, banner_level, banner_msg = summarize_customer_order_eligibility(
+                    selected_order,
+                    selected_payment,
+                )
+
+                pay_currency = (
+                    str(selected_payment.get("currency") or "").strip()
+                    if selected_payment is not None
+                    else ""
+                )
+                pay_amount_display = (
+                    f"{pay_currency + ' ' if pay_currency else ''}{selected_payment.get('payment_amount')}"
+                    if selected_payment is not None
+                    else "—"
+                )
+                existing_ref_display = "None"
+                if selected_payment is not None and selected_payment.get("existing_refund_id"):
+                    existing_ref_display = (
+                        f"#{selected_payment.get('existing_refund_id')} "
+                        f"({selected_payment.get('existing_refund_status')})"
+                    )
+
+                kv_items: list[tuple[str, Any]] = [
+                    ("Order ID", f"#{selected_order.get('order_id')}"),
+                    ("Order Total", selected_order.get("total_amount")),
+                    (
+                        "Transaction ID",
+                        f"#{selected_payment.get('transaction_id')}"
+                        if selected_payment is not None
+                        else "None",
+                    ),
+                    ("Payment Amount", pay_amount_display),
+                    (
+                        "Payment Status",
+                        selected_payment.get("payment_status")
+                        if selected_payment is not None
+                        else "None",
+                    ),
+                    ("Refund Eligibility", "Eligible" if is_eligible else banner_msg),
+                    ("Existing Refund", existing_ref_display),
+                ]
+                is_demo_record = bool(
+                    selected_order.get("is_demo")
+                    or (selected_payment is not None and selected_payment.get("is_demo"))
+                )
+                if is_demo_record:
+                    kv_items.append(
+                        (
+                            "Record Type",
+                            selected_order.get("demo_label")
+                            or (selected_payment or {}).get("demo_label")
+                            or "Demo Data (Synthetic)",
+                        )
+                    )
+
+                render_key_value_grid(kv_items)
+                if is_demo_record:
+                    st.caption(
+                        "Demo Mode: Synthetic order and mock completed payment provisioned for refund testing."
+                    )
+
+                if not is_eligible:
+                    getattr(st, banner_level)(banner_msg)
+
+                if selected_payment is not None:
+                    selected_order_id = int(selected_order["order_id"])
+                    selected_txn_id = int(selected_payment["transaction_id"])
+                    default_amt_str = str(selected_payment.get("payment_amount") or "25.00")
+
+                    with st.form("customer_refund_submit_form"):
+                        col1, col2, col3 = st.columns(3)
+                        with col1:
+                            order_id = st.number_input(
+                                "Order ID",
+                                min_value=1,
+                                step=1,
+                                value=selected_order_id,
+                                key=f"cust_order_id_{selected_order_id}_{selected_txn_id}",
+                            )
+                        with col2:
+                            transaction_id = st.number_input(
+                                "Payment Transaction ID",
+                                min_value=1,
+                                step=1,
+                                value=selected_txn_id,
+                                key=f"cust_txn_id_{selected_order_id}_{selected_txn_id}",
+                            )
+                        with col3:
+                            refund_amount = st.text_input(
+                                "Requested Refund Amount",
+                                value=default_amt_str,
+                                key=f"cust_refund_amt_{selected_order_id}_{selected_txn_id}",
+                            )
+
+                        refund_reason = st.text_area(
+                            "Refund Reason",
+                            placeholder="Describe the issue with your order...",
+                            max_chars=500,
+                        )
+                        customer_message = st.text_area(
+                            "Additional Message (Optional)",
+                            placeholder="Any helpful context for the reviewer...",
+                            max_chars=2000,
+                        )
+                        idem_nonce = str(st.session_state.get("_draft_idem_nonce") or "")
+                        if not idem_nonce:
+                            idem_nonce = uuid.uuid4().hex[:8]
+                            st.session_state["_draft_idem_nonce"] = idem_nonce
+                        default_idem = (
+                            st.session_state.get("_draft_idem_key")
+                            or f"ui-{uuid.uuid4().hex[:12]}"
+                        )
+                        st.session_state["_draft_idem_key"] = default_idem
+                        idempotency_key = st.text_input(
+                            "Idempotency Key (prevents duplicate submissions on retry)",
+                            value=default_idem,
+                            max_chars=128,
+                            key=f"cust_idem_key_{idem_nonce}",
+                        )
+                        submitted = st.form_submit_button(
+                            "Submit Refund Request", type="primary", use_container_width=True
+                        )
 
         if submitted:
             st.session_state["_draft_idem_key"] = idempotency_key

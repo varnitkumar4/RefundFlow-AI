@@ -240,6 +240,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "VIRA_AI"
     APP_ENV: str = "development"
     DEBUG: bool = True
+    DEMO_MODE: bool = False
 
     # Groq LLM
     LLM_PROVIDER: str = "mock"
@@ -460,6 +461,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Unsupported PAYMENT_GATEWAY_PROVIDER '{gw_provider}'; use 'mock', 'http', or 'razorpay'"
             )
+        if self.DEMO_MODE:
+            if app_env == "production":
+                raise ValueError("DEMO_MODE must be false when APP_ENV='production'")
+            if gw_provider != "mock":
+                raise ValueError(
+                    "DEMO_MODE=true requires PAYMENT_GATEWAY_PROVIDER='mock'"
+                )
         if not math.isfinite(float(self.PAYMENT_GATEWAY_TIMEOUT_SECONDS)) or self.PAYMENT_GATEWAY_TIMEOUT_SECONDS <= 0.0 or self.PAYMENT_GATEWAY_TIMEOUT_SECONDS > 120.0:
             raise ValueError("PAYMENT_GATEWAY_TIMEOUT_SECONDS must be > 0 and <= 120")
         if self.PAYMENT_GATEWAY_BASE_URL and self.PAYMENT_GATEWAY_BASE_URL.strip():
@@ -585,6 +593,8 @@ def validate_production_deployment_settings(target: Settings) -> None:
 
     if (target.VIRA_MOCK_GATEWAY_MODE or "").strip():
         raise ValueError("VIRA_MOCK_GATEWAY_MODE must not be set when APP_ENV='production'")
+    if target.DEMO_MODE:
+        raise ValueError("DEMO_MODE must be false when APP_ENV='production'")
     gw_provider = (target.PAYMENT_GATEWAY_PROVIDER or "mock").strip().lower()
     if gw_provider not in {"http", "razorpay"}:
         raise ValueError(

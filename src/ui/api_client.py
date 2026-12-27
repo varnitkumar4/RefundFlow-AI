@@ -208,6 +208,9 @@ class ViraAPIClient:
         return self._request("GET", "/api/v1/auth/me")
 
     # Customer Portal APIs
+    def list_customer_orders(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/orders")
+
     def submit_refund(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/refunds", json_body=payload)
 

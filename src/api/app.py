@@ -630,6 +630,7 @@ def create_app(
     db_health_check_fn: Callable[..., bool] | None = None,
     chroma_health_check_fn: Callable[[], Any] | None = None,
     verify_schema_on_startup: bool | None = None,
+    demo_mode: bool | None = None,
 ) -> FastAPI:
     """Create and configure the RefundFlow AI FastAPI application.
 
@@ -683,6 +684,19 @@ def create_app(
         if explicit_docs is not None
         else not (resolved_app_env == "production" or resolved_auth_mode == "oidc")
     )
+
+    explicit_demo = _parse_bool_env_or_setting("DEMO_MODE", demo_mode)
+    resolved_demo_mode = bool(
+        explicit_demo if explicit_demo is not None else settings.DEMO_MODE
+    )
+    if resolved_demo_mode:
+        if resolved_app_env == "production":
+            raise ValueError("DEMO_MODE must be false when APP_ENV='production'")
+        effective_gw = (_get_env_or_setting("PAYMENT_GATEWAY_PROVIDER") or "mock").strip().lower()
+        if effective_gw != "mock":
+            raise ValueError("DEMO_MODE=true requires PAYMENT_GATEWAY_PROVIDER='mock'")
+        if default_gateway is not None and not isinstance(default_gateway, MockPaymentGateway):
+            raise ValueError("DEMO_MODE=true requires MockPaymentGateway")
 
     env_cp_backend = os.getenv("WORKFLOW_CHECKPOINTER_BACKEND")
     resolved_backend = (
@@ -970,6 +984,7 @@ def create_app(
         fastapi_app.state.session_factory = resolved_session_factory
         fastapi_app.state.auth_mode = resolved_auth_mode
         fastapi_app.state.app_env = resolved_app_env
+        fastapi_app.state.demo_mode = resolved_demo_mode
         fastapi_app.state.authenticator = worker_authenticator
         fastapi_app.state.webhook_secret = worker_webhook_secret
         fastapi_app.state.webhook_secrets = worker_webhook_secrets

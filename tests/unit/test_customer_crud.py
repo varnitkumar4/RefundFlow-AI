@@ -409,3 +409,124 @@ def test_get_or_create_customer_by_oidc_sub_recovers_from_toctou_between_sub_and
     finally:
         customer_crud.get_customer_by_email = real_get_email
         engine.dispose()
+
+
+def test_jit_demo_mode_provisions_single_labeled_demo_order_atomically():
+    from sqlalchemy.pool import StaticPool
+
+    from src.database.crud.customer import (
+        DEMO_ORDER_TOTAL,
+        DEMO_PAYMENT_CURRENCY,
+        DEMO_PAYMENT_METHOD,
+        DEMO_PAYMENT_PROVIDER,
+        is_demo_payment_transaction,
+    )
+    from src.database.models import Customer, Order, PaymentTransaction
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+
+    try:
+        with Session() as s:
+            # 1. Default demo_mode=False never creates orders/payments
+            cust_off = get_or_create_customer_by_oidc_sub(
+                s,
+                sub="auth0|demo-off-user",
+                email="demo.off@example.com",
+                email_verified=True,
+                name="No Demo",
+            )
+            assert s.query(Order).filter(Order.customer_id == cust_off.customer_id).count() == 0
+
+            # 2. Existing customer does NOT receive demo data even if demo_mode=True later
+            cust_existing = get_or_create_customer_by_oidc_sub(
+                s,
+                sub="auth0|demo-off-user",
+                email="demo.off@example.com",
+                email_verified=True,
+                name="No Demo",
+                demo_mode=True,
+            )
+            assert cust_existing.customer_id == cust_off.customer_id
+            assert s.query(Order).filter(Order.customer_id == cust_off.customer_id).count() == 0
+
+            # 3. Genuinely new customer with demo_mode=True receives 1 labeled demo order & 1 mock completed payment
+            cust_demo = get_or_create_customer_by_oidc_sub(
+                s,
+                sub="auth0|demo-on-user",
+                email="demo.on@example.com",
+                email_verified=True,
+                name="Demo User",
+                demo_mode=True,
+            )
+            orders = s.query(Order).filter(Order.customer_id == cust_demo.customer_id).all()
+            assert len(orders) == 1
+            assert orders[0].total_amount == DEMO_ORDER_TOTAL
+            assert orders[0].order_id > 0
+
+            payments = (
+                s.query(PaymentTransaction)
+                .filter(PaymentTransaction.order_id == orders[0].order_id)
+                .all()
+            )
+            assert len(payments) == 1
+            pay = payments[0]
+            assert pay.payment_amount == DEMO_ORDER_TOTAL
+            assert pay.currency == DEMO_PAYMENT_CURRENCY
+            assert pay.payment_status == "completed"
+            assert pay.payment_method == DEMO_PAYMENT_METHOD
+            assert pay.payment_provider == DEMO_PAYMENT_PROVIDER
+            assert pay.provider_payment_id == f"mock_demo_cust_{cust_demo.customer_id}"
+            assert is_demo_payment_transaction(pay) is True
+
+            # 4. Subsequent login with demo_mode=True never duplicates orders
+            cust_repeat = get_or_create_customer_by_oidc_sub(
+                s,
+                sub="auth0|demo-on-user",
+                email="demo.on@example.com",
+                email_verified=True,
+                name="Demo User",
+                demo_mode=True,
+            )
+            assert cust_repeat.customer_id == cust_demo.customer_id
+            assert s.query(Order).filter(Order.customer_id == cust_demo.customer_id).count() == 1
+
+            # 5. Failure inside PaymentTransaction rolls back Customer + Order atomically
+            original_flush = s.flush
+
+            def _fail_on_payment_flush(*args, **kwargs):
+                for obj in list(s.new):
+                    if isinstance(obj, PaymentTransaction):
+                        raise IntegrityError("INSERT INTO payment_transactions", {}, Exception("simulated"))
+                return original_flush(*args, **kwargs)
+
+            s.flush = _fail_on_payment_flush  # type: ignore[method-assign]
+            try:
+                with pytest.raises(Exception):
+                    get_or_create_customer_by_oidc_sub(
+                        s,
+                        sub="auth0|demo-rollback",
+                        email="demo.rollback@example.com",
+                        email_verified=True,
+                        name="Rollback User",
+                        demo_mode=True,
+                    )
+            finally:
+                s.flush = original_flush  # type: ignore[method-assign]
+
+            s.rollback()
+            assert get_customer_by_oidc_sub(s, "auth0|demo-rollback") is None
+            assert (
+                s.query(Order)
+                .join(Customer, Customer.customer_id == Order.customer_id)
+                .filter(Customer.oidc_sub == "auth0|demo-rollback")
+                .count()
+                == 0
+            )
+    finally:
+        engine.dispose()

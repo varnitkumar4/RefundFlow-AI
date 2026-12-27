@@ -41,6 +41,8 @@ def test_api_client_headers_serialization_and_all_routes():
             return httpx.Response(200, json={"status": "healthy", "db_ok": True, "chroma_ok": True, "chroma_chunks": 31, "checkpointer_type": "InMemorySaver"})
         if request.url.path == "/api/v1/auth/me":
             return httpx.Response(200, json={"caller_id": "c1", "role": "customer", "customer_id": 5, "is_dev_auth": True})
+        if request.url.path == "/api/v1/orders":
+            return httpx.Response(200, json={"customer_id": 5, "orders": [], "total": 0})
         if request.url.path == "/api/v1/refunds":
             body = json.loads(request.content.decode("utf-8"))
             assert body["refund_amount"] == "45.50"
@@ -70,6 +72,7 @@ def test_api_client_headers_serialization_and_all_routes():
     client = _mock_client(handler, token="my-tok")
     assert client.health()["status"] == "healthy"
     assert client.get_current_identity()["role"] == "customer"
+    assert client.list_customer_orders()["total"] == 0
     assert client.submit_refund({"order_id": 1, "transaction_id": 1, "refund_amount": Decimal("45.50"), "refund_reason": "Damaged"})["refund_id"] == 12
     assert client.get_refund_status(12)["refund_status"] == "pending_approval"
     assert client.get_refund_detail(12)["image_contents_verified"] is False

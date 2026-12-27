@@ -1,4 +1,5 @@
 
+from decimal import Decimal
 import hashlib
 from typing import Any
 
@@ -6,8 +7,24 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from src.database.models import Customer
+from src.database.models import Customer, Order, PaymentTransaction
 from src.schemas.customer import CustomerCreate
+
+DEMO_ORDER_TOTAL = Decimal("100.00")
+DEMO_PAYMENT_CURRENCY = "INR"
+DEMO_PAYMENT_METHOD = "demo_card"
+DEMO_PAYMENT_PROVIDER = "mock"
+DEMO_PROVIDER_PAYMENT_PREFIX = "mock_demo_cust_"
+
+
+def is_demo_payment_transaction(payment: PaymentTransaction) -> bool:
+    """Return True when a PaymentTransaction represents synthetic demo data."""
+    provider = (getattr(payment, "payment_provider", None) or "").strip().lower()
+    method = (getattr(payment, "payment_method", None) or "").strip().lower()
+    pid = (getattr(payment, "provider_payment_id", None) or "").strip()
+    return provider == DEMO_PAYMENT_PROVIDER and (
+        pid.startswith(DEMO_PROVIDER_PAYMENT_PREFIX) or method == DEMO_PAYMENT_METHOD
+    )
 
 
 class CustomerOnboardingError(ValueError):
@@ -107,6 +124,7 @@ def get_or_create_customer_by_oidc_sub(
     email: str | None,
     email_verified: Any,
     name: str | None = None,
+    demo_mode: bool = False,
 ) -> Customer:
     """Resolve or atomically provision a Customer row strictly from verified OIDC identity.
 
@@ -114,6 +132,9 @@ def get_or_create_customer_by_oidc_sub(
     - Looks up existing customers ONLY by `oidc_sub` (never links accounts solely by email).
     - Blocks anonymized / tombstoned customers from logging in or re-registering.
     - Requires strict `email_verified is True` (boolean) before provisioning new customers.
+    - When `demo_mode=True`, provisions at most one synthetic demo order and linked mock
+      completed payment strictly inside the same atomic transaction only for genuinely new
+      customers (existing customers or duplicate concurrent logins never receive duplicates).
     - Uses a database SAVEPOINT (`db.begin_nested()`) so concurrent first-login races
       roll back safely and resolve to the single winning customer record.
     """
@@ -183,6 +204,24 @@ def get_or_create_customer_by_oidc_sub(
             )
             db.add(customer)
             db.flush()
+            if demo_mode:
+                demo_order = Order(
+                    customer_id=customer.customer_id,
+                    total_amount=DEMO_ORDER_TOTAL,
+                )
+                db.add(demo_order)
+                db.flush()
+                demo_payment = PaymentTransaction(
+                    order_id=demo_order.order_id,
+                    payment_amount=DEMO_ORDER_TOTAL,
+                    currency=DEMO_PAYMENT_CURRENCY,
+                    payment_status="completed",
+                    payment_method=DEMO_PAYMENT_METHOD,
+                    payment_provider=DEMO_PAYMENT_PROVIDER,
+                    provider_payment_id=f"{DEMO_PROVIDER_PAYMENT_PREFIX}{customer.customer_id}",
+                )
+                db.add(demo_payment)
+                db.flush()
         db.commit()
         db.refresh(customer)
         return customer

@@ -692,3 +692,223 @@ def test_oidc_jit_customer_onboarding_lifecycle_and_concurrency(db, tmp_path, mo
         server.shutdown()
         server.server_close()
         _cleanup(db, created_customers, created_orders)
+
+
+def test_oidc_jit_demo_mode_concurrency_existing_customer_and_safety_guards(
+    db, tmp_path, monkeypatch
+):
+    from src.database.crud.customer import (
+        create_customer,
+        get_or_create_customer_by_oidc_sub,
+        is_demo_payment_transaction,
+    )
+    from src.database.models import PaymentTransaction
+    from src.schemas.customer import CustomerCreate
+
+    persist_dir, col, provider = _setup_indexed_chroma(tmp_path)
+    created_customers: list[int] = []
+    created_orders: list[int] = []
+
+    priv1, jwk1 = _gen_rsa_jwk("auth0-demo-key")
+
+    class _MockJWKSHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/.well-known/jwks.json":
+                body = json.dumps({"keys": [jwk1]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockJWKSHandler)
+    jwks_port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        # Pre-existing customer onboarded BEFORE DEMO_MODE was enabled
+        existing_sub = f"auth0|pre-existing-{uuid.uuid4().hex[:8]}"
+        existing_cust = get_or_create_customer_by_oidc_sub(
+            db,
+            sub=existing_sub,
+            email=f"pre.{uuid.uuid4().hex[:8]}@example.com",
+            email_verified=True,
+            name="Pre Existing",
+            demo_mode=False,
+        )
+        created_customers.append(existing_cust.customer_id)
+
+        issuer = "https://mock-auth0-demo.refundflow.test/"
+        audience = "https://api.refundflow-ai"
+        monkeypatch.setenv("AUTH_MODE", "oidc")
+        monkeypatch.setenv("OIDC_ISSUER", issuer)
+        monkeypatch.setenv("OIDC_AUDIENCE", audience)
+        monkeypatch.setenv("OIDC_JWKS_URL", f"http://127.0.0.1:{jwks_port}/.well-known/jwks.json")
+        monkeypatch.setenv("OIDC_ALGORITHMS", "RS256")
+        monkeypatch.setenv("OIDC_ROLE_CLAIM", "https://refundflow-ai/roles")
+        monkeypatch.setenv("OIDC_EMAIL_CLAIM", "https://refundflow-ai/email,email")
+        monkeypatch.setenv(
+            "OIDC_EMAIL_VERIFIED_CLAIM",
+            "https://refundflow-ai/email_verified,email_verified",
+        )
+        monkeypatch.setenv("OIDC_NAME_CLAIM", "https://refundflow-ai/name,name")
+        monkeypatch.setenv("OIDC_JIT_CUSTOMER_ONBOARDING", "true")
+        monkeypatch.setenv("OIDC_ROLE_MAP_JSON", json.dumps({"customer": "customer"}))
+        monkeypatch.setenv("PAYMENT_GATEWAY_PROVIDER", "mock")
+
+        # 1. Fail-closed guards: DEMO_MODE forbidden in production or with non-mock payment gateways
+        with pytest.raises(ValueError, match="DEMO_MODE"):
+            create_app(
+                session_factory=SessionLocal,
+                auth_mode="oidc",
+                app_env="production",
+                trusted_hosts=["api.example.com"],
+                demo_mode=True,
+                persist_directory=persist_dir,
+                collection_name=col,
+                embedding_provider=provider,
+                auto_index_policies=False,
+                workflow=object(),
+            )
+        monkeypatch.setenv("PAYMENT_GATEWAY_PROVIDER", "razorpay")
+        with pytest.raises(ValueError, match="PAYMENT_GATEWAY_PROVIDER='mock'"):
+            create_app(
+                session_factory=SessionLocal,
+                auth_mode="oidc",
+                app_env="staging",
+                demo_mode=True,
+                persist_directory=persist_dir,
+                collection_name=col,
+                embedding_provider=provider,
+                auto_index_policies=False,
+                workflow=object(),
+            )
+        monkeypatch.setenv("PAYMENT_GATEWAY_PROVIDER", "mock")
+
+        def _sign_auth0(*, sub: str, extra: dict | None = None) -> str:
+            now = datetime.now(timezone.utc)
+            payload = {
+                "sub": sub,
+                "iss": issuer,
+                "aud": audience,
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+                "https://refundflow-ai/roles": ["customer"],
+                **(extra or {}),
+            }
+            return jwt.encode(payload, priv1, algorithm="RS256", headers={"kid": "auth0-demo-key"})
+
+        app = create_app(
+            session_factory=SessionLocal,
+            auth_mode="oidc",
+            app_env="development",
+            demo_mode=True,
+            persist_directory=persist_dir,
+            collection_name=col,
+            embedding_provider=provider,
+            min_similarity=0.2,
+            auto_index_policies=False,
+            checkpointer_backend="postgres",
+            rate_limit_enabled=False,
+        )
+
+        with TestClient(app) as client:
+            # 2. Existing customer does NOT receive demo orders when signing in with DEMO_MODE=true
+            tok_existing = _sign_auth0(sub=existing_sub)
+            r_existing_orders = client.get(
+                "/api/v1/orders",
+                headers={"Authorization": f"Bearer {tok_existing}"},
+            )
+            assert r_existing_orders.status_code == 200
+            assert r_existing_orders.json()["total"] == 0
+
+            # 3. 4 concurrent first-time logins provision exactly 1 customer, 1 demo order, 1 mock payment
+            demo_sub = f"auth0|demo-conc-{uuid.uuid4().hex[:8]}"
+            tok_demo = _sign_auth0(
+                sub=demo_sub,
+                extra={
+                    "https://refundflow-ai/email": f"demo.conc.{uuid.uuid4().hex[:6]}@example.com",
+                    "https://refundflow-ai/email_verified": True,
+                    "https://refundflow-ai/name": "Concurrent Demo Customer",
+                },
+            )
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                resps = list(
+                    pool.map(
+                        lambda _i: client.get(
+                            "/api/v1/orders",
+                            headers={"Authorization": f"Bearer {tok_demo}"},
+                        ),
+                        range(4),
+                    )
+                )
+            assert all(r.status_code == 200 for r in resps)
+            customer_ids = {r.json()["customer_id"] for r in resps}
+            assert len(customer_ids) == 1
+            demo_cid = next(iter(customer_ids))
+            created_customers.append(demo_cid)
+
+            db.expire_all()
+            demo_orders = db.query(Order).filter(Order.customer_id == demo_cid).all()
+            assert len(demo_orders) == 1
+            created_orders.append(demo_orders[0].order_id)
+            demo_payments = (
+                db.query(PaymentTransaction)
+                .filter(PaymentTransaction.order_id == demo_orders[0].order_id)
+                .all()
+            )
+            assert len(demo_payments) == 1
+            assert is_demo_payment_transaction(demo_payments[0]) is True
+
+            # Verify GET /api/v1/orders payload labels synthetic demo data clearly
+            orders_body = resps[0].json()
+            assert orders_body["total"] == 1
+            ord_item = orders_body["orders"][0]
+            assert ord_item["is_demo"] is True
+            assert ord_item["demo_label"] == "Demo Data (Synthetic)"
+            assert ord_item["has_eligible_payment"] is True
+            pay_item = ord_item["payments"][0]
+            assert pay_item["is_demo"] is True
+            assert pay_item["currency"] == "INR"
+            assert pay_item["payment_status"] == "completed"
+
+            # 4. Subsequent login never duplicates demo orders
+            r_repeat = client.get("/api/v1/orders", headers={"Authorization": f"Bearer {tok_demo}"})
+            assert r_repeat.status_code == 200
+            assert r_repeat.json()["total"] == 1
+            assert db.query(Order).filter(Order.customer_id == demo_cid).count() == 1
+
+            # 5. Demo order goes through normal workflow + mandatory HITL (cannot auto-approve)
+            r_sub = client.post(
+                "/api/v1/refunds",
+                headers={"Authorization": f"Bearer {tok_demo}"},
+                json={
+                    "order_id": ord_item["order_id"],
+                    "transaction_id": pay_item["transaction_id"],
+                    "refund_amount": "100.00",
+                    "refund_reason": "Testing unused item return flow on demo order",
+                },
+            )
+            assert r_sub.status_code == 202
+            assert r_sub.json()["can_auto_approve"] is False
+            assert r_sub.json()["can_execute_refund"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        if created_customers:
+            db.expire_all()
+            extra_orders = [
+                o.order_id
+                for o in db.query(Order).filter(Order.customer_id.in_(created_customers)).all()
+            ]
+            for oid in extra_orders:
+                if oid not in created_orders:
+                    created_orders.append(oid)
+        _cleanup(db, created_customers, created_orders)

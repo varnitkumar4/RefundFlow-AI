@@ -102,6 +102,7 @@ def get_current_caller(
     token = _extract_bearer_token(authorization)
     caller = authenticator.authenticate(token)
     if caller.role == "customer" and not caller.is_dev_auth and caller.customer_id is None:
+        demo_mode_enabled = bool(getattr(request.app.state, "demo_mode", False))
         try:
             customer = get_or_create_customer_by_oidc_sub(
                 db,
@@ -109,6 +110,7 @@ def get_current_caller(
                 email=caller.oidc_email,
                 email_verified=caller.oidc_email_verified,
                 name=caller.oidc_name,
+                demo_mode=demo_mode_enabled,
             )
         except UnverifiedCustomerEmailError as exc:
             logger.warning("Rejected OIDC customer onboarding: unverified or invalid email")

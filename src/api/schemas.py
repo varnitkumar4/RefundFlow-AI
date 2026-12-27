@@ -562,3 +562,61 @@ class RateLimitCleanupResponse(BaseModel):
     cutoff_window: int
     batch_size: int
     skipped_locked: bool = False
+
+
+class CustomerOrderPaymentItem(BaseModel):
+    """Customer-safe summary of a payment transaction linked to a customer's order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: int
+    order_id: int
+    payment_amount: Decimal
+    currency: str | None = None
+    payment_status: str
+    payment_method: str
+    eligible: bool
+    eligibility_status: Literal[
+        "eligible",
+        "pending_payment",
+        "already_refunded",
+        "ineligible_payment_status",
+        "ineligible_amount",
+    ]
+    eligibility_reason: str
+    existing_refund_id: int | None = None
+    existing_refund_status: str | None = None
+    is_demo: bool = False
+    demo_label: str | None = None
+
+
+class CustomerOrderItem(BaseModel):
+    """Customer-safe order summary with linked payments and refund eligibility."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: int
+    total_amount: Decimal
+    has_eligible_payment: bool
+    eligibility_status: Literal[
+        "eligible",
+        "pending_payment",
+        "already_refunded",
+        "ineligible_payment_status",
+        "ineligible_amount",
+        "no_payment",
+    ]
+    eligibility_reason: str
+    is_demo: bool = False
+    demo_label: str | None = None
+    payments: list[CustomerOrderPaymentItem] = Field(default_factory=list)
+
+
+class CustomerOrderListResponse(BaseModel):
+    """Authenticated customer's orders scoped strictly to caller.customer_id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: int
+    orders: list[CustomerOrderItem] = Field(default_factory=list)
+    total: int
