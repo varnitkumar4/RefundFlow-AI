@@ -774,3 +774,104 @@ class WebhookEventRecord(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class LoginActivityEvent(Base):
+    """Append-only authentication & session lifecycle audit log (never stores credentials)."""
+
+    __tablename__ = "login_activity_events"
+
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('login_success', 'login_failure', 'logout', 'session_expired', 'token_refresh')",
+            name="ck_login_activity_event_type",
+        ),
+        CheckConstraint(
+            "outcome IN ('success', 'failure')",
+            name="ck_login_activity_outcome",
+        ),
+        Index(
+            "ix_login_activity_occurred_event",
+            "occurred_at",
+            "event_type",
+        ),
+        Index(
+            "ix_login_activity_lower_email",
+            text("lower(email)"),
+        ),
+    )
+
+    event_id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True,
+    )
+
+    event_type: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        index=True,
+    )
+
+    outcome: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        index=True,
+    )
+
+    caller_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        index=True,
+    )
+
+    customer_id: Mapped[int | None] = mapped_column(
+        ForeignKey("customers.customer_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    reviewer_id: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    email: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        index=True,
+    )
+
+    display_name: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
+    )
+
+    role: Mapped[str | None] = mapped_column(
+        String(40),
+        nullable=True,
+        index=True,
+    )
+
+    auth_provider: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        default="unknown",
+    )
+
+    failure_reason: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
+    )
+
+    request_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True,
+    )

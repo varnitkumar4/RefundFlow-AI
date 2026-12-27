@@ -350,7 +350,7 @@ def login_with_token(
         raise ValueError("Please enter a valid Bearer authentication token.")
 
     authed_client = api_client.with_token(cleaned)
-    identity = authed_client.get_current_identity()
+    identity = authed_client.get_current_identity(auth_action="login")
 
     role = str(identity.get("role") or "")
     if not get_allowed_pages_for_role(role):
@@ -496,6 +496,21 @@ def logout(
         session_state.pop(k, None)
 
 
+def _notify_session_end_safely(
+    api_client: ViraAPIClient | None,
+    token: str | None,
+    *,
+    reason: str,
+) -> None:
+    """Best-effort backend audit notification for explicit logout or session expiry."""
+    if api_client is None or not token or not str(token).strip():
+        return
+    try:
+        api_client.with_token(str(token).strip()).record_logout(reason=reason)
+    except ViraAPIError:
+        pass
+
+
 def is_session_expired(
     session_state: MutableMapping[str, Any],
     *,
@@ -552,7 +567,9 @@ def _refresh_record_with_oidc(
                 allow_localhost_http=allow_localhost_http_for_ui_env(),
                 transport=transport,
             )
-            identity = api_client.with_token(token_set.access_token).get_current_identity()
+            identity = api_client.with_token(token_set.access_token).get_current_identity(
+                auth_action="refresh"
+            )
         except (OIDCAuthenticationError, ViraAPIError, ValueError) as exc:
             logger.warning("OIDC session refresh failed exc=%s", type(exc).__name__)
             return None
@@ -659,6 +676,9 @@ def restore_session_from_cookie(
             now_fn=now_fn,
         )
         if refreshed is None:
+            _notify_session_end_safely(
+                api_client, record.access_token, reason="session_expired"
+            )
             store.delete_session(cookie_handle)
             logout(
                 session_state,
@@ -683,6 +703,9 @@ def restore_session_from_cookie(
                     now_fn=now_fn,
                 )
                 if refreshed is None:
+                    _notify_session_end_safely(
+                        api_client, record.access_token, reason="session_expired"
+                    )
                     store.delete_session(cookie_handle)
                     logout(
                         session_state,
@@ -754,6 +777,7 @@ def ensure_active_session(
     store = session_store or get_shared_ui_session_store()
     handle = session_state.get(SESSION_HANDLE_KEY)
     if isinstance(handle, str) and handle and store.get_session(handle) is None:
+        _notify_session_end_safely(api_client, str(token), reason="session_expired")
         logout(
             session_state,
             session_store=store,
@@ -774,6 +798,7 @@ def ensure_active_session(
         ):
             return True
         if is_session_expired(session_state, leeway_seconds=0.0, now_fn=now_fn):
+            _notify_session_end_safely(api_client, str(token), reason="session_expired")
             logout(
                 session_state,
                 session_store=store,

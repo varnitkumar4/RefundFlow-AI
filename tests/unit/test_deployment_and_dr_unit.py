@@ -112,6 +112,7 @@ def test_schema_guard_blocks_missing_tables_stale_alembic_and_startup_accepts_he
                 "audit_logs",
                 "customers",
                 "human_approvals",
+                "login_activity_events",
                 "notifications",
                 "operational_alerts",
                 "ops_metric_aggregates",

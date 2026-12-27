@@ -662,3 +662,149 @@ def test_ui_action_feedback_busy_locks_flash_banners_and_401_propagation(monkeyp
     assert ui_common.is_action_busy("rev_claim_11") is False
     assert ui_common.get_action_key("rev_claim_11") == "rev_claim_11_g1"
     assert ("api_error", "ALREADY_CLAIMED") in shown
+
+
+def test_operations_login_activity_dashboard_filters_pagination_and_empty_state(monkeypatch):
+    from datetime import date
+    from src.ui.pages import operations_dashboard as ops_page
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def metric(self, *_a, **_kw):
+            return None
+
+        def caption(self, *_a, **_kw):
+            return None
+
+        def button(self, *_a, **_kw):
+            return False
+
+    # 1. Non-admin access is rejected immediately in UI too
+    errors: list[str] = []
+    monkeypatch.setattr(ops_page.st, "error", lambda msg: errors.append(str(msg)))
+    ops_page.render_operations_dashboard(
+        client=ViraAPIClient(base_url="http://api.local", token="t"),
+        caller={"caller_id": "cust-1", "role": "customer"},
+    )
+    assert any("admin" in e.lower() for e in errors)
+
+    # 2. Query builder & row formatting
+    params = ops_page.build_login_activity_query_params(
+        limit=50,
+        offset=25,
+        use_date_range=True,
+        start_date=date(2026, 12, 20),
+        end_date=date(2026, 12, 27),
+        email=" alice@example.com ",
+        role="customer",
+        event_type="login_success",
+        outcome="all",
+    )
+    assert params["limit"] == 50
+    assert params["offset"] == 25
+    assert params["email"] == "alice@example.com"
+    assert params["role"] == "customer"
+    assert params["event_type"] == "login_success"
+    assert params["outcome"] is None
+    assert params["start_date"].startswith("2026-12-20T00:00:00")
+    assert params["end_date"].startswith("2026-12-27T23:59:59")
+
+    with pytest.raises(ValueError, match="Start Date"):
+        ops_page.build_login_activity_query_params(
+            use_date_range=True,
+            start_date=date(2026, 12, 28),
+            end_date=date(2026, 12, 20),
+        )
+
+    formatted = ops_page.format_login_activity_rows(
+        [
+            {
+                "occurred_at": "2026-12-27T12:34:56+00:00",
+                "display_name": "Jane Doe",
+                "email": "jane@example.com",
+                "role": "customer",
+                "event_type": "login_success",
+                "auth_provider": "google",
+                "outcome": "success",
+                "failure_reason": None,
+                "request_id": "req-99",
+            }
+        ]
+    )
+    assert formatted[0]["User Name"] == "Jane Doe"
+    assert formatted[0]["Email"] == "jane@example.com"
+    assert formatted[0]["Outcome"] == "SUCCESS"
+    assert formatted[0]["Provider"] == "google"
+
+    # 3. Full render helper exercises loading spinner, KPIs, table, and empty state
+    captured = {"dataframes": [], "infos": [], "metrics": []}
+    fake_state: dict = {}
+    monkeypatch.setattr(ops_page.st, "session_state", fake_state)
+    monkeypatch.setattr(ops_page.st, "subheader", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ops_page.st, "caption", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ops_page.st, "spinner", lambda *_a, **_kw: _Ctx())
+    monkeypatch.setattr(ops_page.st, "text_input", lambda *_a, **_kw: "")
+    monkeypatch.setattr(ops_page.st, "checkbox", lambda *_a, **_kw: False)
+    monkeypatch.setattr(ops_page.st, "date_input", lambda *_a, **kw: kw.get("value"))
+    monkeypatch.setattr(ops_page.st, "selectbox", lambda _lbl, opts, **_kw: opts[0])
+    monkeypatch.setattr(ops_page.st, "dataframe", lambda rows, **_kw: captured["dataframes"].append(rows))
+    monkeypatch.setattr(ops_page.st, "info", lambda msg: captured["infos"].append(str(msg)))
+
+    class _Col(_Ctx):
+        def text_input(self, *_a, **_kw):
+            return ""
+
+        def selectbox(self, _lbl, options=(), **_kw):
+            opts = list(options)
+            return opts[0] if opts else None
+
+        def checkbox(self, *_a, **_kw):
+            return False
+
+        def date_input(self, *_a, **kw):
+            return kw.get("value")
+
+        def metric(self, label, val):
+            captured["metrics"].append((label, val))
+
+    monkeypatch.setattr(
+        ops_page.st,
+        "columns",
+        lambda spec: [_Col() for _ in (spec if isinstance(spec, list) else range(spec))],
+    )
+
+    empty_client = ViraAPIClient(
+        base_url="http://api.local",
+        token="tok-adm",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "summary": {
+                        "total_successful_logins": 4,
+                        "total_failed_logins": 2,
+                        "total_logouts": 1,
+                        "total_session_expiries": 1,
+                        "total_token_refreshes": 3,
+                        "recent_active_users_24h": 2,
+                    },
+                    "items": [],
+                    "total": 0,
+                    "limit": 25,
+                    "offset": 0,
+                    "has_more": False,
+                },
+            )
+        ),
+    )
+    ops_page.render_login_activity_section(client=empty_client)
+    assert ("Total Successful Logins", 4) in captured["metrics"]
+    assert ("Failed Login Attempts", 2) in captured["metrics"]
+    assert ("Recent Active Users (24h)", 2) in captured["metrics"]
+    assert ("Logouts / Expiries", 2) in captured["metrics"]
+    assert any("No login activity records" in msg for msg in captured["infos"])

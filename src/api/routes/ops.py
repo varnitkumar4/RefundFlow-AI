@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hmac
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
@@ -21,12 +21,19 @@ from src.api.schemas import (
     AgentMetricSummary,
     AlertRecoveryResponse,
     APIErrorResponse,
+    LoginActivityItemResponse,
+    LoginActivityListResponse,
+    LoginActivitySummaryResponse,
     OperationalAlertSummary,
     OpsSummaryResponse,
     RateLimitCleanupResponse,
 )
 from src.config.settings import settings
 from src.database.connection import SessionLocal
+from src.database.crud.login_activity import (
+    get_login_activity_summary,
+    list_login_activity_events,
+)
 from src.database.models import (
     HumanApproval,
     Notification,
@@ -293,4 +300,82 @@ def trigger_rate_limit_cleanup(
         cutoff_window=result.cutoff_window,
         batch_size=result.batch_size,
         skipped_locked=result.skipped_locked,
+    )
+
+
+@router.get(
+    "/api/v1/ops/login-activity",
+    response_model=LoginActivityListResponse,
+    responses={
+        400: {"model": APIErrorResponse},
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+    },
+)
+def get_admin_login_activity(
+    limit: int = Query(default=25, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    start_date: datetime | None = Query(default=None),
+    end_date: datetime | None = Query(default=None),
+    email: str | None = Query(default=None, max_length=255),
+    role: Literal["customer", "human_reviewer", "finance_reviewer", "admin", "unknown"] | None = Query(
+        default=None
+    ),
+    event_type: Literal[
+        "login_success", "login_failure", "logout", "session_expired", "token_refresh"
+    ] | None = Query(default=None),
+    outcome: Literal["success", "failure"] | None = Query(default=None),
+    _caller: AuthenticatedCaller = Depends(require_ops_caller),
+    db: Session = Depends(get_db),
+) -> LoginActivityListResponse:
+    """Return paginated authentication activity & summary KPIs strictly for authorized admins."""
+    try:
+        rows, total = list_login_activity_events(
+            db,
+            limit=limit,
+            offset=offset,
+            start_date=start_date,
+            end_date=end_date,
+            email=email,
+            role=role,
+            event_type=event_type,
+            outcome=outcome,
+        )
+        summary_counts = get_login_activity_summary(
+            db,
+            start_date=start_date,
+            end_date=end_date,
+            email=email,
+            role=role,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return LoginActivityListResponse(
+        summary=LoginActivitySummaryResponse(**summary_counts),
+        items=[
+            LoginActivityItemResponse(
+                event_id=row.event_id,
+                event_type=row.event_type,  # type: ignore[arg-type]
+                outcome=row.outcome,  # type: ignore[arg-type]
+                caller_id=row.caller_id,
+                customer_id=row.customer_id,
+                reviewer_id=row.reviewer_id,
+                display_name=row.display_name,
+                email=row.email,
+                role=row.role,
+                auth_provider=row.auth_provider,
+                failure_reason=row.failure_reason,
+                request_id=row.request_id,
+                occurred_at=row.occurred_at,
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(rows)) < total,
     )

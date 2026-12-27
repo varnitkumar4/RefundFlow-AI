@@ -620,3 +620,61 @@ class CustomerOrderListResponse(BaseModel):
     customer_id: int
     orders: list[CustomerOrderItem] = Field(default_factory=list)
     total: int
+
+
+class LogoutAuditResponse(BaseModel):
+    """Sanitized confirmation for backend-verified logout or session-expiry recording."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recorded: bool = True
+    event_type: Literal["logout", "session_expired"]
+    caller_id: str
+
+
+class LoginActivitySummaryResponse(BaseModel):
+    """Aggregate authentication telemetry counts for the Operations Admin dashboard."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_successful_logins: int = 0
+    total_failed_logins: int = 0
+    total_logouts: int = 0
+    total_session_expiries: int = 0
+    total_token_refreshes: int = 0
+    recent_active_users_24h: int = 0
+
+
+class LoginActivityItemResponse(BaseModel):
+    """Sanitized login/session activity event excluding tokens, secrets, and raw headers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: int
+    event_type: Literal[
+        "login_success", "login_failure", "logout", "session_expired", "token_refresh"
+    ]
+    outcome: Literal["success", "failure"]
+    caller_id: str | None = None
+    customer_id: int | None = None
+    reviewer_id: str | None = None
+    display_name: str | None = None
+    email: str | None = None
+    role: str | None = None
+    auth_provider: str
+    failure_reason: str | None = None
+    request_id: str | None = None
+    occurred_at: datetime
+
+
+class LoginActivityListResponse(BaseModel):
+    """Paginated login activity response restricted strictly to authorized admin callers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: LoginActivitySummaryResponse
+    items: list[LoginActivityItemResponse] = Field(default_factory=list)
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1)
+    offset: int = Field(ge=0)
+    has_more: bool

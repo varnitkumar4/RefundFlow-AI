@@ -23,6 +23,7 @@ REQUIRED_APPLICATION_TABLES: frozenset[str] = frozenset(
         "audit_logs",
         "customers",
         "human_approvals",
+        "login_activity_events",
         "notifications",
         "operational_alerts",
         "ops_metric_aggregates",

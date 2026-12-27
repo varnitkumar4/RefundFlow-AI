@@ -1,5 +1,6 @@
-"""Restricted aggregate-only Operations Dashboard for authorized admin callers."""
+"""Restricted Operations, Telemetry, and Security Login Activity Dashboard for admin callers."""
 
+from datetime import date, datetime, time, timezone
 from typing import Any
 
 import streamlit as st
@@ -23,6 +24,211 @@ def _counts_to_rows(counts: dict[str, Any] | None, label: str) -> list[dict[str,
     if not counts:
         return []
     return [{label: k, "Count": v} for k, v in counts.items()]
+
+
+def build_login_activity_query_params(
+    *,
+    limit: int = 25,
+    offset: int = 0,
+    use_date_range: bool = False,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    email: str | None = None,
+    role: str = "all",
+    event_type: str = "all",
+    outcome: str = "all",
+) -> dict[str, Any]:
+    """Validate and serialize Admin Login Activity filter parameters safely."""
+    start_iso: str | None = None
+    end_iso: str | None = None
+    if use_date_range:
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise ValueError("Start Date must be earlier than or equal to End Date.")
+        if start_date is not None:
+            start_iso = datetime.combine(start_date, time.min, tzinfo=timezone.utc).isoformat()
+        if end_date is not None:
+            end_iso = datetime.combine(end_date, time.max, tzinfo=timezone.utc).isoformat()
+
+    clean_email = email.strip() if isinstance(email, str) and email.strip() else None
+    return {
+        "limit": max(1, min(200, int(limit))),
+        "offset": max(0, int(offset)),
+        "start_date": start_iso,
+        "end_date": end_iso,
+        "email": clean_email,
+        "role": None if role == "all" else role,
+        "event_type": None if event_type == "all" else event_type,
+        "outcome": None if outcome == "all" else outcome,
+    }
+
+
+def format_login_activity_rows(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Format sanitized backend login audit items into display table rows."""
+    if not items:
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        rows.append(
+            {
+                "Time (UTC)": str(item.get("occurred_at") or "-")[:19].replace("T", " "),
+                "User Name": item.get("display_name") or item.get("reviewer_id") or item.get("caller_id") or "-",
+                "Email": item.get("email") or "-",
+                "Role": item.get("role") or "unknown",
+                "Event": item.get("event_type") or "-",
+                "Provider": item.get("auth_provider") or "unknown",
+                "Outcome": str(item.get("outcome") or "-").upper(),
+                "Details / Reason": item.get("failure_reason") or ("Signed out" if item.get("event_type") == "logout" else "-"),
+                "Correlation ID": item.get("request_id") or "-",
+            }
+        )
+    return rows
+
+
+def render_login_activity_section(*, client: ViraAPIClient) -> None:
+    """Render paginated, filtered Authentication & Login Activity audit view for admins."""
+    st.subheader("Login Activity & Security Audit")
+    st.caption(
+        "Immutable backend authentication audit trail (tokens, passwords, and secrets are never stored or exposed)."
+    )
+
+    f1, f2, f3, f4 = st.columns(4)
+    email_filter = f1.text_input(
+        "User Email (contains)",
+        key="ops_login_email_filter",
+        placeholder="user@example.com",
+        max_chars=255,
+    )
+    role_filter = f2.selectbox(
+        "Role",
+        options=["all", "customer", "human_reviewer", "finance_reviewer", "admin", "unknown"],
+        key="ops_login_role_filter",
+    )
+    event_filter = f3.selectbox(
+        "Event Type",
+        options=["all", "login_success", "login_failure", "logout", "session_expired", "token_refresh"],
+        key="ops_login_event_filter",
+    )
+    outcome_filter = f4.selectbox(
+        "Outcome",
+        options=["all", "success", "failure"],
+        key="ops_login_outcome_filter",
+    )
+
+    d1, d2, d3, d4 = st.columns([1.1, 1.1, 1.1, 0.9])
+    use_dates = d1.checkbox("Filter UTC Date Range", value=False, key="ops_login_use_dates")
+    today_utc = datetime.now(timezone.utc).date()
+    start_val = d2.date_input(
+        "From Date (UTC)",
+        value=today_utc,
+        disabled=not use_dates,
+        key="ops_login_start_date",
+    )
+    end_val = d3.date_input(
+        "To Date (UTC)",
+        value=today_utc,
+        disabled=not use_dates,
+        key="ops_login_end_date",
+    )
+    page_size = int(
+        d4.selectbox(
+            "Page Size",
+            options=[25, 50, 100],
+            key="ops_login_page_size",
+        )
+    )
+
+    offset_key = "ops_login_activity_offset"
+    filter_sig = (
+        email_filter.strip().lower(),
+        role_filter,
+        event_filter,
+        outcome_filter,
+        bool(use_dates),
+        str(start_val) if use_dates else "",
+        str(end_val) if use_dates else "",
+        page_size,
+    )
+    if st.session_state.get("ops_login_filter_sig") != filter_sig:
+        st.session_state["ops_login_filter_sig"] = filter_sig
+        st.session_state[offset_key] = 0
+
+    current_offset = max(0, int(st.session_state.get(offset_key, 0) or 0))
+    try:
+        query_params = build_login_activity_query_params(
+            limit=page_size,
+            offset=current_offset,
+            use_date_range=bool(use_dates),
+            start_date=start_val if isinstance(start_val, date) else None,
+            end_date=end_val if isinstance(end_val, date) else None,
+            email=email_filter,
+            role=role_filter,
+            event_type=event_filter,
+            outcome=outcome_filter,
+        )
+    except ValueError as val_err:
+        st.warning(str(val_err))
+        return
+
+    with st.spinner("Loading login activity audit logs..."):
+        try:
+            activity_data = client.list_login_activity(**query_params)
+        except ViraAPIError as exc:
+            if exc.is_unauthorized:
+                raise
+            render_api_error(exc)
+            return
+
+    summary = activity_data.get("summary") or {}
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Successful Logins", int(summary.get("total_successful_logins") or 0))
+    m2.metric("Failed Login Attempts", int(summary.get("total_failed_logins") or 0))
+    m3.metric("Recent Active Users (24h)", int(summary.get("recent_active_users_24h") or 0))
+    m4.metric(
+        "Logouts / Expiries",
+        int(summary.get("total_logouts") or 0) + int(summary.get("total_session_expiries") or 0),
+    )
+
+    items = list(activity_data.get("items") or [])
+    total = int(activity_data.get("total") or 0)
+    has_more = bool(activity_data.get("has_more"))
+    rows = format_login_activity_rows(items)
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+    else:
+        st.info("No login activity records match the selected filters.")
+
+    p1, p2, p3 = st.columns([1.6, 0.7, 0.7])
+    shown_start = current_offset + 1 if total > 0 and items else 0
+    shown_end = current_offset + len(items)
+    p1.caption(f"Showing {shown_start}-{shown_end} of {total} login activity event(s).")
+
+    prev_key = "ops_login_prev_page"
+    if p2.button(
+        "Previous Page",
+        key=get_action_key(prev_key),
+        disabled=(current_offset <= 0) or is_action_busy(prev_key),
+        use_container_width=True,
+    ):
+        if try_begin_action(prev_key):
+            try:
+                st.session_state[offset_key] = max(0, current_offset - page_size)
+            finally:
+                finish_ui_action(prev_key)
+            st.rerun()
+
+    next_key = "ops_login_next_page"
+    if p3.button(
+        "Next Page",
+        key=get_action_key(next_key),
+        disabled=(not has_more) or is_action_busy(next_key),
+        use_container_width=True,
+    ):
+        if try_begin_action(next_key):
+            try:
+                st.session_state[offset_key] = current_offset + page_size
+            finally:
+                finish_ui_action(next_key)
+            st.rerun()
 
 
 def render_operations_dashboard(
@@ -268,3 +474,6 @@ def render_operations_dashboard(
                     f"Cleanup finished: deleted={cleanup_res.get('deleted_count')} "
                     f"(cutoff={cleanup_res.get('cutoff_window')}, skipped_locked={cleanup_res.get('skipped_locked')})"
                 )
+
+    st.divider()
+    render_login_activity_section(client=client)

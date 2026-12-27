@@ -407,6 +407,7 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
 
         # Non-NULL Customer.oidc_sub MUST block downgrade of e5f6a7b8c9d0 fail-closed
         _run_alembic("upgrade", "head")
+        _run_alembic("downgrade", "e5f6a7b8c9d0")
         with mig_engine.begin() as conn:
             conn.execute(
                 text("UPDATE customers SET oidc_sub = 'auth0|dr-guard-1' WHERE customer_id = 1")
@@ -430,6 +431,35 @@ def test_alembic_clean_database_upgrade_downgrade_cycle():
             assert sub_val == "auth0|dr-guard-1"
             ver3 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
             assert ver3 == "e5f6a7b8c9d0"
+
+        # Populated login_activity_events MUST block downgrade of f6a7b8c9d0e1 fail-closed
+        _run_alembic("upgrade", "head")
+        with mig_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO login_activity_events (event_type, outcome, caller_id, role, auth_provider) "
+                    "VALUES ('login_success', 'success', 'auth0|dr-guard-1', 'customer', 'auth0')"
+                )
+            )
+        proc_bad_login = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            cwd=str(PROJECT_ROOT),
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc_bad_login.returncode != 0
+        assert "Refusing unsafe downgrade of f6a7b8c9d0e1" in proc_bad_login.stdout
+        with mig_engine.connect() as conn:
+            row_cnt = conn.execute(
+                text("SELECT COUNT(*) FROM login_activity_events")
+            ).scalar()
+            assert int(row_cnt or 0) == 1
+            ver4 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver4 == "f6a7b8c9d0e1"
     finally:
         if mig_engine is not None:
             mig_engine.dispose()

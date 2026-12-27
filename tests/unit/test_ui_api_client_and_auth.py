@@ -41,6 +41,27 @@ def test_api_client_headers_serialization_and_all_routes():
             return httpx.Response(200, json={"status": "healthy", "db_ok": True, "chroma_ok": True, "chroma_chunks": 31, "checkpointer_type": "InMemorySaver"})
         if request.url.path == "/api/v1/auth/me":
             return httpx.Response(200, json={"caller_id": "c1", "role": "customer", "customer_id": 5, "is_dev_auth": True})
+        if request.url.path == "/api/v1/auth/logout":
+            return httpx.Response(200, json={"recorded": True, "event_type": "logout", "caller_id": "c1"})
+        if request.url.path == "/api/v1/ops/login-activity":
+            return httpx.Response(
+                200,
+                json={
+                    "summary": {
+                        "total_successful_logins": 1,
+                        "total_failed_logins": 0,
+                        "total_logouts": 0,
+                        "total_session_expiries": 0,
+                        "total_token_refreshes": 0,
+                        "recent_active_users_24h": 1,
+                    },
+                    "items": [],
+                    "total": 0,
+                    "limit": 25,
+                    "offset": 0,
+                    "has_more": False,
+                },
+            )
         if request.url.path == "/api/v1/orders":
             return httpx.Response(200, json={"customer_id": 5, "orders": [], "total": 0})
         if request.url.path == "/api/v1/refunds":
@@ -72,6 +93,8 @@ def test_api_client_headers_serialization_and_all_routes():
     client = _mock_client(handler, token="my-tok")
     assert client.health()["status"] == "healthy"
     assert client.get_current_identity()["role"] == "customer"
+    assert client.record_logout()["event_type"] == "logout"
+    assert client.list_login_activity()["summary"]["total_successful_logins"] == 1
     assert client.list_customer_orders()["total"] == 0
     assert client.submit_refund({"order_id": 1, "transaction_id": 1, "refund_amount": Decimal("45.50"), "refund_reason": "Damaged"})["refund_id"] == 12
     assert client.get_refund_status(12)["refund_status"] == "pending_approval"
@@ -130,6 +153,10 @@ def test_api_client_error_timeout_and_invalid_json_handling():
 
 
 def test_auth_me_endpoint_role_navigation_and_logout():
+    from unittest.mock import MagicMock
+
+    from src.api.dependencies import get_db
+
     auth = DevTokenAuthenticator(
         {
             "t-cust": AuthenticatedCaller(caller_id="cust-1", role="customer", customer_id=7, is_dev_auth=True),
@@ -145,6 +172,7 @@ def test_auth_me_endpoint_role_navigation_and_logout():
         db_health_check_fn=lambda _db=None: True,
         chroma_health_check_fn=lambda: (True, 5),
     )
+    app.dependency_overrides[get_db] = lambda: MagicMock()
 
     with TestClient(app) as tc:
         assert tc.get("/api/v1/auth/me").status_code == 401

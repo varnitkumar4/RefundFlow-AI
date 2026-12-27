@@ -18,6 +18,7 @@ from src.database.models import (
     AuditLog,
     Customer,
     HumanApproval,
+    LoginActivityEvent,
     Notification,
     OperationalAlertRecord,
     Order,
@@ -214,6 +215,21 @@ DATA_CLASSIFICATION_INVENTORY: tuple[TablePrivacyClassification, ...] = (
         anonymizable_on_approved_request=False,
         deletable_after_retention=False,
         notes="Append-only financial & security audit history.",
+    ),
+    TablePrivacyClassification(
+        storage_name="login_activity_events",
+        category="immutable_audit",
+        contains_direct_pii=True,
+        contains_contact_details=True,
+        contains_free_text=False,
+        contains_evidence_metadata=False,
+        contains_payment_references=False,
+        contains_financial_audit_data=False,
+        contains_workflow_snapshots=False,
+        sensitive_fields=("email", "display_name", "caller_id"),
+        anonymizable_on_approved_request=True,
+        deletable_after_retention=False,
+        notes="Append-only authentication audit trail; redacts email/display_name on approved anonymization while preserving event counts and outcomes.",
     ),
     TablePrivacyClassification(
         storage_name="notifications",
@@ -730,6 +746,13 @@ def anonymize_customer_pii(
             .filter(Notification.customer_id == customer_id)
             .all()
         )
+        login_filter = LoginActivityEvent.customer_id == customer_id
+        if locked_cust.oidc_sub:
+            login_filter = or_(
+                LoginActivityEvent.customer_id == customer_id,
+                LoginActivityEvent.caller_id == locked_cust.oidc_sub,
+            )
+        login_events = db.query(LoginActivityEvent).filter(login_filter).all()
         threads = _collect_customer_workflow_threads(
             db,
             customer_id=customer_id,
@@ -806,6 +829,14 @@ def anonymize_customer_pii(
             notif.recipient = anon_email
             notif.subject = f"[REDACTED Notification #{notif.notification_id} - {notif.event_type}]"
             notif.message = f"[REDACTED per privacy policy {cfg.policy_reference}]"
+
+        for ev in login_events:
+            if ev.email is not None:
+                ev.email = anon_email
+            if ev.display_name is not None:
+                ev.display_name = anon_name
+            if ev.caller_id and not ev.caller_id.startswith("redacted:"):
+                ev.caller_id = locked_cust.oidc_sub
 
         redacted_free_text = 0
         if cfg.free_text_anonymization_mode == "redact_full":

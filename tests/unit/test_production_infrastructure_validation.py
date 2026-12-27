@@ -219,6 +219,7 @@ def test_dependency_outage_503_and_app_rollback_compatibility(tmp_path):
                 "audit_logs",
                 "customers",
                 "human_approvals",
+                "login_activity_events",
                 "notifications",
                 "operational_alerts",
                 "ops_metric_aggregates",

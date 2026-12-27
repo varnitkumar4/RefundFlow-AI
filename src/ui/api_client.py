@@ -204,8 +204,18 @@ class ViraAPIClient:
     def get_readiness(self) -> dict[str, Any]:
         return self._request("GET", "/health/ready")
 
-    def get_current_identity(self) -> dict[str, Any]:
-        return self._request("GET", "/api/v1/auth/me")
+    def get_current_identity(
+        self, *, auth_action: str | None = None
+    ) -> dict[str, Any]:
+        params = {"auth_action": auth_action} if auth_action is not None else None
+        return self._request("GET", "/api/v1/auth/me", params=params)
+
+    def record_logout(self, *, reason: str = "logout") -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/auth/logout",
+            params={"reason": reason},
+        )
 
     # Customer Portal APIs
     def list_customer_orders(self) -> dict[str, Any]:
@@ -391,4 +401,31 @@ class ViraAPIClient:
             "POST",
             "/api/v1/ops/alerts/recover",
             params={"limit": limit},
+        )
+
+    def list_login_activity(
+        self,
+        *,
+        limit: int = 25,
+        offset: int = 0,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        email: str | None = None,
+        role: str | None = None,
+        event_type: str | None = None,
+        outcome: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/api/v1/ops/login-activity",
+            params={
+                "limit": limit,
+                "offset": offset,
+                "start_date": start_date,
+                "end_date": end_date,
+                "email": email,
+                "role": role,
+                "event_type": event_type,
+                "outcome": outcome,
+            },
         )

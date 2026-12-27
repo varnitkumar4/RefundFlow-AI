@@ -5,6 +5,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import Depends, Header, HTTPException, Request, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.auth import (
@@ -27,6 +28,7 @@ from src.database.crud.customer import (
     CustomerIdentityConflictError,
     CustomerOnboardingError,
     UnverifiedCustomerEmailError,
+    get_customer_by_id,
     get_or_create_customer_by_oidc_sub,
 )
 from src.services.approval_service import DEFAULT_REVIEW_QUEUE_ID
@@ -133,7 +135,32 @@ def get_current_caller(
             customer_id=customer.customer_id,
             reviewer_id=None,
             is_dev_auth=False,
+            oidc_email=customer.email,
+            oidc_email_verified=caller.oidc_email_verified,
+            oidc_name=customer.name,
         )
+    if (
+        caller.role == "customer"
+        and caller.customer_id is not None
+        and caller.oidc_email is None
+        and isinstance(db, Session)
+    ):
+        try:
+            db_customer = get_customer_by_id(db, caller.customer_id)
+        except SQLAlchemyError:
+            db.rollback()
+            db_customer = None
+        if db_customer is not None:
+            return AuthenticatedCaller(
+                caller_id=caller.caller_id,
+                role="customer",
+                customer_id=caller.customer_id,
+                reviewer_id=None,
+                is_dev_auth=caller.is_dev_auth,
+                oidc_email=db_customer.email,
+                oidc_email_verified=caller.oidc_email_verified,
+                oidc_name=db_customer.name,
+            )
     return caller
 
 

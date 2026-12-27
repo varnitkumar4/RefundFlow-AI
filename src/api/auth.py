@@ -9,7 +9,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from fastapi import HTTPException, status
 import httpx
 import jwt
-from jwt import InvalidTokenError, PyJWK
+from jwt import ExpiredSignatureError, InvalidTokenError, PyJWK
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.config.settings import (
@@ -362,7 +362,27 @@ class OIDCJWTAuthenticator:
             )
         return next(iter(mapped_roles))
 
-    def authenticate(self, bearer_token: str | None) -> AuthenticatedCaller:
+    def _extract_verified_profile(
+        self, claims: Mapping[str, Any]
+    ) -> tuple[str | None, bool | None, str | None]:
+        raw_email = _extract_claim_path(claims, self._mapping.email_claim)
+        raw_email_verified = _extract_claim_path(claims, self._mapping.email_verified_claim)
+        raw_name = _extract_claim_path(claims, self._mapping.name_claim)
+
+        verified_flag = (
+            raw_email_verified if isinstance(raw_email_verified, bool) else None
+        )
+        clean_email: str | None = None
+        if raw_email_verified is not False and isinstance(raw_email, str) and raw_email.strip():
+            clean_email = raw_email.strip().lower()
+        clean_name = (
+            raw_name.strip()[:120]
+            if isinstance(raw_name, str) and raw_name.strip()
+            else None
+        )
+        return clean_email, verified_flag, clean_name
+
+    def _decode_jwt(self, bearer_token: str | None, *, verify_exp: bool = True) -> dict[str, Any]:
         if not bearer_token or not bearer_token.strip():
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -398,7 +418,7 @@ class OIDCJWTAuthenticator:
         )
 
         try:
-            claims = jwt.decode(
+            return jwt.decode(
                 token,
                 key=signing_key.key,
                 algorithms=list(self._allowed_algorithms),
@@ -408,8 +428,8 @@ class OIDCJWTAuthenticator:
                 options={
                     "require": ["exp", "iss", "aud", "sub"],
                     "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_nbf": True,
+                    "verify_exp": verify_exp,
+                    "verify_nbf": verify_exp,
                     "verify_iss": True,
                     "verify_aud": True,
                 },
@@ -421,6 +441,49 @@ class OIDCJWTAuthenticator:
                 detail="Invalid or expired authentication credentials",
             ) from exc
 
+    def inspect_verified_claims_ignoring_expiry(
+        self, bearer_token: str | None
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Verify JWT signature/issuer/audience (ignoring expiry) solely for failure auditing."""
+        if not bearer_token or not bearer_token.strip():
+            return None, "missing_credentials"
+        try:
+            self._decode_jwt(bearer_token, verify_exp=True)
+            is_expired = False
+        except HTTPException as exp_exc:
+            if isinstance(exp_exc.__cause__, ExpiredSignatureError):
+                is_expired = True
+            else:
+                if exp_exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+                    return None, "jwks_unavailable"
+                return None, "invalid_jwt"
+
+        try:
+            claims = self._decode_jwt(bearer_token, verify_exp=False)
+        except HTTPException:
+            return None, "invalid_jwt"
+
+        sub = claims.get("sub")
+        caller_id = sub.strip() if isinstance(sub, str) and sub.strip() else None
+        clean_email, _, clean_name = self._extract_verified_profile(claims)
+        best_role = "unknown"
+        try:
+            best_role = self._resolve_role(claims)
+        except HTTPException:
+            best_role = "unknown"
+        return (
+            {
+                "caller_id": caller_id,
+                "email": clean_email,
+                "display_name": clean_name,
+                "role": best_role,
+            },
+            "token_expired" if is_expired else "",
+        )
+
+    def authenticate(self, bearer_token: str | None) -> AuthenticatedCaller:
+        claims = self._decode_jwt(bearer_token, verify_exp=True)
+
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub.strip():
             raise HTTPException(
@@ -429,6 +492,7 @@ class OIDCJWTAuthenticator:
             )
         caller_id = sub.strip()
         role = self._resolve_role(claims)
+        clean_email, verified_email_flag, clean_name = self._extract_verified_profile(claims)
 
         if role == "customer":
             # Fail closed on mixed privilege claims (customer + reviewer_id).
@@ -458,6 +522,9 @@ class OIDCJWTAuthenticator:
                     customer_id=parsed_cid,
                     reviewer_id=None,
                     is_dev_auth=False,
+                    oidc_email=clean_email,
+                    oidc_email_verified=verified_email_flag,
+                    oidc_name=clean_name,
                 )
 
             if not self._allow_jit_customer_onboarding:
@@ -466,10 +533,7 @@ class OIDCJWTAuthenticator:
                     detail="Verified customer identifier claim is missing or invalid",
                 )
 
-            raw_email = _extract_claim_path(claims, self._mapping.email_claim)
             raw_email_verified = _extract_claim_path(claims, self._mapping.email_verified_claim)
-            raw_name = _extract_claim_path(claims, self._mapping.name_claim)
-
             if raw_email_verified is False:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -481,16 +545,6 @@ class OIDCJWTAuthenticator:
                     detail="Verified email claim must be a boolean true",
                 )
 
-            clean_email = (
-                raw_email.strip().lower()
-                if isinstance(raw_email, str) and raw_email.strip()
-                else None
-            )
-            clean_name = (
-                raw_name.strip()
-                if isinstance(raw_name, str) and raw_name.strip()
-                else None
-            )
             return AuthenticatedCaller(
                 caller_id=caller_id,
                 role="customer",
@@ -498,7 +552,7 @@ class OIDCJWTAuthenticator:
                 reviewer_id=None,
                 is_dev_auth=False,
                 oidc_email=clean_email,
-                oidc_email_verified=raw_email_verified if isinstance(raw_email_verified, bool) else None,
+                oidc_email_verified=verified_email_flag,
                 oidc_name=clean_name,
             )
 
@@ -517,6 +571,9 @@ class OIDCJWTAuthenticator:
                 customer_id=None,
                 reviewer_id=None,
                 is_dev_auth=False,
+                oidc_email=clean_email,
+                oidc_email_verified=verified_email_flag,
+                oidc_name=clean_name,
             )
 
         raw_rid = _extract_claim_path(claims, self._mapping.reviewer_id_claim)
@@ -539,4 +596,7 @@ class OIDCJWTAuthenticator:
             customer_id=None,
             reviewer_id=normalized_reviewer,
             is_dev_auth=False,
+            oidc_email=clean_email,
+            oidc_email_verified=verified_email_flag,
+            oidc_name=clean_name,
         )

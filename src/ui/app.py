@@ -442,6 +442,10 @@ def main() -> None:
 
     def _perform_sign_out() -> None:
         id_token_hint = get_id_token(st.session_state)
+        try:
+            base_client.with_token(token).record_logout(reason="logout")
+        except ViraAPIError:
+            pass
         logout(
             st.session_state,
             notice=("info", "You have been signed out."),
