@@ -54,6 +54,7 @@ Local Docker services (`postgres`, local Chroma volume, local Keycloak `http://1
 - **Mock Safety Guards (No Real Refunds):**
   - `PAYMENT_GATEWAY_PROVIDER=mock`
   - `EMAIL_PROVIDER=mock`
+  - `DEMO_MODE=true` *(optional; defaults to `false` — enable **only** on `refundflow-api` in staging with `APP_ENV=staging` and `PAYMENT_GATEWAY_PROVIDER=mock`; forbidden when `APP_ENV=production` or with non-mock payment gateways)*
   - Leave `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `PAYMENT_GATEWAY_BASE_URL`, `VIRA_DEV_TOKENS_JSON` **unset**.
 - **RAG & LLM:**
   - `RAG_EMBEDDING_PROVIDER=mock`
@@ -79,6 +80,22 @@ Local Docker services (`postgres`, local Chroma volume, local Keycloak `http://1
   - `TRUSTED_HOSTS=<your-api-service>.onrender.com`
   - `CORS_ALLOWED_ORIGINS=https://<your-ui-service>.onrender.com`
   - *(Note: Render terminates TLS externally at its load balancer. Keep `REQUIRE_HTTPS_PROXY=false` in `APP_ENV=staging` unless you explicitly list Render's internal edge proxy CIDRs in `TRUSTED_PROXY_IPS`.)*
+
+### Optional Staging Demo Onboarding (`DEMO_MODE`)
+
+By default, `DEMO_MODE` is `false` (in `Settings`, `.env.example`, and `render.yaml`) so no synthetic orders or payments are ever provisioned unless explicitly enabled.
+
+To let first-time staging testers immediately try the Customer Portal order selector without manual database seeding, you may set `DEMO_MODE=true` **only on the `refundflow-api` Render service** (`refundflow-ui` does not read or require `DEMO_MODE`):
+
+- **Required conditions:**
+  - `APP_ENV=staging` (non-production)
+  - `PAYMENT_GATEWAY_PROVIDER=mock`
+  - `OIDC_JIT_CUSTOMER_ONBOARDING=true`
+- **Production prohibition:** `DEMO_MODE=true` is **strictly forbidden in production**. Both `Settings` validation and FastAPI startup reject `DEMO_MODE=true` whenever `APP_ENV=production` or when a non-mock payment gateway (`http`, `razorpay`) is configured.
+- **Provisioning behavior:** Only **genuinely new JIT customer accounts** created on first verified OIDC login receive **one synthetic ₹100 INR order** (`₹100.00`, labeled `[Demo Data]`) and **one linked `completed` mock payment** (`demo_card`, `mock` provider) atomically in the same database transaction.
+- **No backfill & no duplicates:** **Existing customers are never backfilled**, and **repeated or concurrent logins never create duplicate demo orders or payments**.
+- **No real money movement:** Demo records remain mock-only; every refund request still requires mandatory backend human approval and never executes real payments or refunds.
+- **Staging database hygiene:** Synthetic demo orders and payments **persist in the external staging PostgreSQL database** (e.g., Neon) across container restarts. **Never mix synthetic demo rows or a staging database into a production database.**
 
 ---
 

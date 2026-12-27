@@ -45,7 +45,8 @@ The system is designed around human-supervised decisions rather than autonomous 
 - **Evidence workflow:** supports requesting, collecting, and reviewing additional evidence.
 - **Duplicate protection:** idempotency and duplicate-refund controls.
 - **Payment safeguards:** maximum of three total payment attempts and manual reconciliation for unknown outcomes.
-- **Role-separated interfaces:** customer, human reviewer, finance reviewer, and operations dashboards.
+- **Role-separated interfaces:** customer, human reviewer, finance reviewer, and operations dashboards, including an Auth0 OIDC login view and a customer-owned order selector backed by `GET /api/v1/orders`.
+- **Optional demo onboarding (`DEMO_MODE`):** disabled by default (`false`); when enabled in staging with mock payments, automatically provisions one labeled synthetic ₹100 order and completed mock payment for genuinely new JIT customers.
 - **Operational visibility:** audit logging, metrics, health checks, and alert handling.
 
 ## Architecture
@@ -98,7 +99,7 @@ Agent outputs are advisory. Agents cannot independently approve a refund, overri
 
 ## Refund workflow
 
-1. **Ingestion:** receive an authenticated refund request or verified webhook event.
+1. **Ingestion & order selection:** customer selects an owned order and linked payment via `GET /api/v1/orders` (populated from PostgreSQL rather than typing manual IDs), or a verified webhook event is ingested.
 2. **Validation:** validate request data, order ownership, payment status, and refund amount.
 3. **Customer context:** load relevant customer refund history.
 4. **Parallel analysis:** run the five agents through LangGraph.
@@ -110,7 +111,12 @@ Agent outputs are advisory. Agents cannot independently approve a refund, overri
 
 ## Application screenshots
 
-The image paths below are the repository's current screenshot references. Replace these with fresh captures after the planned UI redesign is complete.
+The image files below reflect an **earlier pre-redesign UI** (for example, [docs/images/customer-portal.png](docs/images/customer-portal.png) still shows manual Order ID and Payment Transaction ID number inputs rather than the redesigned SaaS dashboard, customer-owned order selector, and `[Demo Data]` badge). Replace all four files below with fresh captures from the current UI:
+
+- `docs/images/customer-portal.png`
+- `docs/images/human-reviewer-dashboard.png`
+- `docs/images/finance-reconciliation-dashboard.png`
+- `docs/images/operations-dashboard.png`
 
 ### Customer portal
 
@@ -160,15 +166,35 @@ The image paths below are the repository's current screenshot references. Replac
 
 ## Live demo and deployment
 
-The current demo is hosted using:
+The current demo (deployed on Render from branch `main`, including commit `37fe0cd`) uses:
 
-- **Streamlit UI:** [https://refundflow-ui.onrender.com](https://refundflow-ui.onrender.com)
-- **FastAPI service:** [https://refundflow-api.onrender.com](https://refundflow-api.onrender.com)
+- **Streamlit UI (`refundflow-ui`):** [https://refundflow-ui.onrender.com](https://refundflow-ui.onrender.com) (`VIRA_UI_AUTH_MODE=oidc`)
+- **FastAPI service (`refundflow-api`):** [https://refundflow-api.onrender.com](https://refundflow-api.onrender.com) (`APP_ENV=staging`, `AUTH_MODE=oidc`, `PAYMENT_GATEWAY_PROVIDER=mock`, `EMAIL_PROVIDER=mock`, `LLM_PROVIDER=mock`, `RAG_EMBEDDING_PROVIDER=mock`)
 - **Database:** Neon PostgreSQL
 
 The hosted environment is a demonstration deployment, not a production financial service. Render Free services may sleep after inactivity, which can make the first request slower. The current deployment also uses a cross-region Render/Neon setup, which can add database network latency.
 
+**Deployed mock/demo mode vs. local Groq mode:**
+
+- In the hosted Render staging deployment (`render.yaml`), `LLM_PROVIDER`, `PAYMENT_GATEWAY_PROVIDER`, `EMAIL_PROVIDER`, and `RAG_EMBEDDING_PROVIDER` are all configured in **mock** mode so no real LLM calls, emails, payments, or refunds are executed.
+- In a **local** development environment (`.env`), you can keep `LLM_PROVIDER=mock` or optionally configure `LLM_PROVIDER=groq` with your own `GROQ_API_KEY`.
+
+**Optional `DEMO_MODE` for new OIDC customers:**
+
+- `DEMO_MODE` defaults to `false` (both in `Settings` and `.env.example`).
+- It may only be enabled (`DEMO_MODE=true`) in non-production environments (such as `APP_ENV=staging` on `refundflow-api`) paired with `PAYMENT_GATEWAY_PROVIDER=mock`. Application startup rejects `DEMO_MODE=true` when `APP_ENV=production` or when any live payment gateway provider (`http`, `razorpay`) is configured.
+- When `DEMO_MODE=true` and `OIDC_JIT_CUSTOMER_ONBOARDING=true`, a genuinely new OIDC-authenticated customer receives exactly **one clearly labeled synthetic ₹100.00 order** (`[Demo Data]`, `INR`, `demo_card`, `mock` provider) and **one linked `completed` mock payment** atomically during first login.
+- Existing customers and concurrent duplicate logins do **not** receive extra or duplicate demo orders, and no real money movement or real refund execution ever occurs.
+
 Do not submit real customer financial data or expect real-money refunds from this demo. Payment and email integrations are configured for mock/demo behavior in the current milestone.
+
+### Customer-owned order selector
+
+In the Customer Portal (**Request a Refund**), customers no longer need to guess internal `Order ID` or `Payment Transaction ID` values:
+
+- The UI queries `GET /api/v1/orders`, which resolves `customer_id` exclusively from the authenticated session (explicit `?customer_id=` query parameters are rejected with HTTP `422`).
+- Customers see a selector populated with their own orders, linked payments, payment status (`completed`, `pending`, etc.), existing refund notices, clear empty-state guidance when no orders exist, and explicit `[Demo Data]` badges for synthetic `DEMO_MODE` records.
+- Selected order and payment IDs prefill the refund submission form, while backend ownership checks, policy/fraud/evidence agents, and mandatory authorized human approval remain strictly enforced.
 
 ## Run locally
 
@@ -205,9 +231,9 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Review `.env` and configure the local database and development settings. The example configuration uses mock providers by default where supported.
+Review `.env` and set your local database credentials (`POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`). The `.env.example` template uses `APP_ENV=development`, `DEMO_MODE=false`, and mock providers (`LLM_PROVIDER=mock`, `PAYMENT_GATEWAY_PROVIDER=mock`, `EMAIL_PROVIDER=mock`, `RAG_EMBEDDING_PROVIDER=mock`) by default.
 
-To use Groq for LLM requests, configure the following in your local `.env`:
+**Optional local Groq LLM configuration:** unlike the hosted Render demo (which runs with `LLM_PROVIDER=mock`), you can use Groq locally by setting the following in `.env`:
 
 ```env
 LLM_PROVIDER=groq
@@ -283,7 +309,7 @@ The deployed application uses **Auth0 OIDC** for sign-in. The API validates acce
 - `finance_reviewer`
 - `admin`
 
-Customer onboarding and privileged-role authorization are handled separately. A public customer signup must not grant reviewer, finance, or admin privileges. Privileged users must be provisioned and authorized through the configured role/allowlist process.
+Customer onboarding and privileged-role authorization are handled separately (`OIDC_JIT_CUSTOMER_ONBOARDING=true`). Public customer signup resolves the customer record from verified OIDC `sub` and verified email only, resolves `customer_id` server-side from PostgreSQL, and never grants `human_reviewer`, `finance_reviewer`, or `admin` privileges. Privileged users must be provisioned and authorized through the configured role claims and backend allowlists (`VIRA_AUTHORIZED_REVIEWERS`, `VIRA_AUTHORIZED_FINANCE_REVIEWERS`, `VIRA_AUTHORIZED_OPS_USERS`).
 
 For local-only development, the token-based configuration above may be used where enabled. Never use development tokens in a public deployment.
 
@@ -298,7 +324,7 @@ python -m pytest tests/e2e_browser -v
 python -m pytest -v
 ```
 
-A previous project run recorded **306 passed, 0 failed, and 0 skipped** across unit, integration, and browser E2E tests. This is a historical result, not a claim that the current checkout has just been tested. Re-run the suite after changes to verify the current result.
+For commit `37fe0cd`, the targeted 37-test customer order selector, `DEMO_MODE`, OIDC JIT onboarding, UI, and customer CRUD subset passed locally against PostgreSQL (**37 passed, 0 failed, 0 skipped** across `tests/unit/test_customer_crud.py`, `tests/unit/test_api_foundation.py`, `tests/unit/test_ui_api_client_and_auth.py`, `tests/unit/test_ui_dashboards.py`, `tests/integration/test_api_refunds_integration.py`, and `tests/integration/test_oidc_security_integration.py`). Re-run `python -m pytest -v` against a running PostgreSQL instance to verify the full suite in your checkout.
 
 ## Repository structure
 
@@ -322,8 +348,11 @@ RefundFlow-AI/
 ├── deploy/              # Deployment configuration
 ├── scripts/             # Operational scripts
 ├── app.py               # Streamlit entry point
-├── docker-compose.yml
+├── render.yaml          # Render Free Web Services blueprint
 ├── Dockerfile
+├── Dockerfile.api
+├── Dockerfile.ui
+├── docker-compose.yml
 ├── requirements.txt
 └── README.md
 ```
@@ -346,6 +375,7 @@ The included demo policy documents are fictional examples for development and te
 - [Security](docs/security.md)
 - [Privacy and Retention](docs/privacy_and_retention.md)
 - [Deployment and Recovery](docs/deployment_and_recovery.md)
+- [Render Deployment](docs/render_deployment.md)
 - [Operations Runbook](docs/operations_runbook.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Release Checklist](docs/release_checklist.md)
