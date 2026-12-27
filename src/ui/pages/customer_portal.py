@@ -7,7 +7,14 @@ import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
 from src.ui.auth import SESSION_RECENT_REFUNDS_KEY
-from src.ui.components.common import format_status_badge, render_api_error
+from src.ui.components import (
+    format_status_badge,
+    render_api_error,
+    render_key_value_grid,
+    render_page_banner,
+    render_status_pill,
+    render_step_progress,
+)
 from src.ui.config import UIConfig
 
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -184,6 +191,58 @@ def build_customer_status_banner(
     return ("info", "Refund request status retrieved.")
 
 
+def _build_customer_progress_steps(
+    *,
+    refund_status: str | None,
+    workflow_status: str | None,
+    requires_manual_reconciliation: bool,
+) -> list[tuple[str, str, str]]:
+    rs = (refund_status or "").strip().lower()
+    wf = (workflow_status or "").strip().lower()
+
+    if rs in {"executed", "completed", "refunded"} or wf == "payment_succeeded":
+        return [
+            ("Request Intake", "Verified", "done"),
+            ("AI & Policy Review", "Completed", "done"),
+            ("Human Decision", "Approved", "done"),
+            ("Settlement", "Completed", "done"),
+        ]
+    if rs == "rejected" or wf == "rejected":
+        return [
+            ("Request Intake", "Verified", "done"),
+            ("AI & Policy Review", "Evaluated", "done"),
+            ("Decision", "Rejected", "error"),
+            ("Settlement", "Closed", "pending"),
+        ]
+    if requires_manual_reconciliation or rs in {"manual_reconciliation", "escalated_to_finance"}:
+        return [
+            ("Request Intake", "Verified", "done"),
+            ("AI & Policy Review", "Completed", "done"),
+            ("Human Decision", "Approved", "done"),
+            ("Finance Reconciliation", "In Progress", "warn"),
+        ]
+    if rs == "awaiting_evidence" or wf == "awaiting_customer_evidence":
+        return [
+            ("Request Intake", "Verified", "done"),
+            ("AI & Policy Review", "Needs Evidence", "done"),
+            ("Customer Evidence", "Action Needed", "warn"),
+            ("Settlement", "Waiting", "pending"),
+        ]
+    if rs in {"approved", "executing"} or wf == "approved_pending_execution":
+        return [
+            ("Request Intake", "Verified", "done"),
+            ("AI & Policy Review", "Completed", "done"),
+            ("Human Decision", "Approved", "done"),
+            ("Settlement", "Processing", "active"),
+        ]
+    return [
+        ("Request Intake", "Verified", "done"),
+        ("AI & Policy Review", "Completed", "done"),
+        ("Human Review", "In Queue", "active"),
+        ("Settlement", "Pending Approval", "pending"),
+    ]
+
+
 def render_customer_portal(
     *,
     client: ViraAPIClient,
@@ -192,9 +251,10 @@ def render_customer_portal(
 ) -> None:
     """Render the Customer Portal backed strictly by FastAPI refund endpoints."""
     st.header("Customer Portal")
-    st.caption(
-        f"Signed in as `{caller.get('caller_id')}` "
-        f"(Customer ID: `{caller.get('customer_id')}`)"
+    render_page_banner(
+        f"Signed in as {caller.get('caller_id')} · Customer ID #{caller.get('customer_id')}",
+        pill_text="Protected Refund Intake",
+        pill_tone="accent",
     )
 
     tab_submit, tab_status, tab_evidence = st.tabs(
@@ -202,41 +262,60 @@ def render_customer_portal(
     )
 
     with tab_submit:
-        st.subheader("Request a Refund")
-        with st.form("customer_refund_submit_form"):
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                order_id = st.number_input("Order ID", min_value=1, step=1, value=1)
-            with col2:
-                transaction_id = st.number_input(
-                    "Payment Transaction ID", min_value=1, step=1, value=1
-                )
-            with col3:
-                refund_amount = st.text_input("Requested Refund Amount", value="25.00")
+        col_form, col_info = st.columns([2.2, 1])
+        with col_form:
+            st.subheader("Request a Refund")
+            with st.form("customer_refund_submit_form"):
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    order_id = st.number_input("Order ID", min_value=1, step=1, value=1)
+                with col2:
+                    transaction_id = st.number_input(
+                        "Payment Transaction ID", min_value=1, step=1, value=1
+                    )
+                with col3:
+                    refund_amount = st.text_input("Requested Refund Amount", value="25.00")
 
-            refund_reason = st.text_area(
-                "Refund Reason",
-                placeholder="Describe the issue with your order...",
-                max_chars=500,
+                refund_reason = st.text_area(
+                    "Refund Reason",
+                    placeholder="Describe the issue with your order...",
+                    max_chars=500,
+                )
+                customer_message = st.text_area(
+                    "Additional Message (Optional)",
+                    placeholder="Any helpful context for the reviewer...",
+                    max_chars=2000,
+                )
+                idem_nonce = str(st.session_state.get("_draft_idem_nonce") or "")
+                if not idem_nonce:
+                    idem_nonce = uuid.uuid4().hex[:8]
+                    st.session_state["_draft_idem_nonce"] = idem_nonce
+                default_idem = st.session_state.get("_draft_idem_key") or f"ui-{uuid.uuid4().hex[:12]}"
+                st.session_state["_draft_idem_key"] = default_idem
+                idempotency_key = st.text_input(
+                    "Idempotency Key (prevents duplicate submissions on retry)",
+                    value=default_idem,
+                    max_chars=128,
+                    key=f"cust_idem_key_{idem_nonce}",
+                )
+                submitted = st.form_submit_button(
+                    "Submit Refund Request", type="primary", use_container_width=True
+                )
+
+        with col_info:
+            st.markdown(
+                """
+                <div class="vira-card">
+                    <div style="font-weight:600;margin-bottom:0.45rem;">How Review Works</div>
+                    <div class="vira-muted" style="line-height:1.55;">
+                        1. Every refund request is verified against order ownership and payment status.<br>
+                        2. Five parallel AI agents check policy eligibility, duplicate risk, and evidence.<br>
+                        3. Approved refunds always require authorized human sign-off before settlement.
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
-            customer_message = st.text_area(
-                "Additional Message (Optional)",
-                placeholder="Any helpful context for the reviewer...",
-                max_chars=2000,
-            )
-            idem_nonce = str(st.session_state.get("_draft_idem_nonce") or "")
-            if not idem_nonce:
-                idem_nonce = uuid.uuid4().hex[:8]
-                st.session_state["_draft_idem_nonce"] = idem_nonce
-            default_idem = st.session_state.get("_draft_idem_key") or f"ui-{uuid.uuid4().hex[:12]}"
-            st.session_state["_draft_idem_key"] = default_idem
-            idempotency_key = st.text_input(
-                "Idempotency Key (prevents duplicate submissions on retry)",
-                value=default_idem,
-                max_chars=128,
-                key=f"cust_idem_key_{idem_nonce}",
-            )
-            submitted = st.form_submit_button("Submit Refund Request", type="primary")
 
         if submitted:
             st.session_state["_draft_idem_key"] = idempotency_key
@@ -276,17 +355,26 @@ def render_customer_portal(
                             ),
                         )
                         getattr(st, level)(msg)
-                        st.write(
-                            {
-                                "refund_id": res.get("refund_id"),
-                                "order_id": res.get("order_id"),
-                                "refund_status": res.get("refund_status"),
-                                "workflow_status": res.get("workflow_status"),
-                                "message": res.get("message"),
-                                "missing_information": res.get("missing_information") or [],
-                                "can_auto_approve": res.get("can_auto_approve", False),
-                                "can_execute_refund": res.get("can_execute_refund", False),
-                            }
+                        render_step_progress(
+                            _build_customer_progress_steps(
+                                refund_status=res.get("refund_status"),
+                                workflow_status=res.get("workflow_status"),
+                                requires_manual_reconciliation=bool(
+                                    res.get("requires_manual_reconciliation")
+                                ),
+                            )
+                        )
+                        render_key_value_grid(
+                            [
+                                ("Refund ID", res.get("refund_id")),
+                                ("Order ID", res.get("order_id")),
+                                ("Refund Status", format_status_badge(res.get("refund_status"))),
+                                ("Workflow Status", res.get("workflow_status")),
+                                ("missing_information", ", ".join(res.get("missing_information") or []) or "None"),
+                                ("can_auto_approve", res.get("can_auto_approve", False)),
+                                ("can_execute_refund", res.get("can_execute_refund", False)),
+                                ("Summary", res.get("message")),
+                            ]
                         )
                         st.session_state["_draft_idem_key"] = f"ui-{uuid.uuid4().hex[:12]}"
                         st.session_state["_draft_idem_nonce"] = uuid.uuid4().hex[:8]
@@ -308,7 +396,7 @@ def render_customer_portal(
             if recent_ids:
                 st.caption(f"Recent IDs: {', '.join(str(x) for x in recent_ids[:5])}")
 
-        if st.button("Load Refund Status & Details", key="cust_load_status_btn"):
+        if st.button("Load Refund Status & Details", key="cust_load_status_btn", type="primary"):
             with st.spinner("Fetching refund status..."):
                 try:
                     status_data = client.get_refund_status(int(lookup_refund_id))
@@ -326,6 +414,16 @@ def render_customer_portal(
                     )
                     getattr(st, level)(banner_msg)
 
+                    render_step_progress(
+                        _build_customer_progress_steps(
+                            refund_status=status_data.get("refund_status"),
+                            workflow_status=status_data.get("workflow_status"),
+                            requires_manual_reconciliation=bool(
+                                status_data.get("requires_manual_reconciliation")
+                            ),
+                        )
+                    )
+
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Refund ID", status_data.get("refund_id"))
                     m2.markdown(
@@ -340,28 +438,30 @@ def render_customer_portal(
                             "Requested Evidence / Info: "
                             + ", ".join(str(x) for x in status_data["missing_information"])
                         )
-                    st.write(
-                        {
-                            "order_id": detail_data.get("order_id"),
-                            "refund_amount": detail_data.get("refund_amount"),
-                            "refund_reason": detail_data.get("refund_reason"),
-                            "workflow_status": status_data.get("workflow_status"),
-                            "requires_manual_reconciliation": status_data.get(
-                                "requires_manual_reconciliation"
+                    render_key_value_grid(
+                        [
+                            ("Order ID", detail_data.get("order_id")),
+                            ("Refund Amount", detail_data.get("refund_amount")),
+                            ("Refund Reason", detail_data.get("refund_reason")),
+                            ("Workflow Status", status_data.get("workflow_status")),
+                            (
+                                "Manual Reconciliation",
+                                status_data.get("requires_manual_reconciliation"),
                             ),
-                            "checkpoint_available": status_data.get("checkpoint_available"),
-                            "image_contents_verified": detail_data.get(
-                                "image_contents_verified", False
+                            ("Checkpoint Available", status_data.get("checkpoint_available")),
+                            (
+                                "image_contents_verified",
+                                detail_data.get("image_contents_verified", False),
                             ),
-                        }
+                        ]
                     )
                     attempts = detail_data.get("payment_attempts") or []
                     if attempts:
-                        st.write("**Payment Attempt Summary**")
+                        st.markdown("**Payment Attempt Summary**")
                         st.dataframe(attempts, use_container_width=True, hide_index=True)
                     notifications = detail_data.get("notifications") or []
                     if notifications:
-                        st.write("**Customer Notifications**")
+                        st.markdown("**Customer Notifications**")
                         st.dataframe(notifications, use_container_width=True, hide_index=True)
 
     with tab_evidence:
@@ -393,7 +493,9 @@ def render_customer_portal(
 
             delivery_notes = st.text_input("Packaging / Delivery Notes (Optional)")
             ev_customer_message = st.text_area("Message to Reviewer (Optional)")
-            submit_ev = st.form_submit_button("Submit Evidence", type="primary")
+            submit_ev = st.form_submit_button(
+                "Submit Evidence", type="primary", use_container_width=True
+            )
 
         if submit_ev:
             accepted, file_errors = validate_evidence_files(
@@ -424,7 +526,10 @@ def render_customer_portal(
                             render_api_error(exc)
                         else:
                             st.success("Evidence submitted successfully for human review.")
-                            st.caption(
-                                f"Workflow Status: {res.get('workflow_status')} | "
-                                f"image_contents_verified: {res.get('image_contents_verified')}"
+                            render_key_value_grid(
+                                [
+                                    ("Refund ID", res.get("refund_id")),
+                                    ("Workflow Status", res.get("workflow_status")),
+                                    ("image_contents_verified", res.get("image_contents_verified")),
+                                ]
                             )

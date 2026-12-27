@@ -3,7 +3,13 @@ from typing import Any
 import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
-from src.ui.components.common import format_status_badge, render_api_error
+from src.ui.components import (
+    format_status_badge,
+    render_api_error,
+    render_key_value_grid,
+    render_page_banner,
+    render_status_pill,
+)
 
 
 def can_claim_review(review_item: dict[str, Any]) -> bool:
@@ -48,9 +54,10 @@ def render_reviewer_dashboard(
 ) -> None:
     """Render the Human Reviewer Dashboard backed strictly by FastAPI review endpoints."""
     st.header("Human Reviewer Dashboard")
-    st.caption(
-        f"Authenticated Reviewer: `{caller.get('reviewer_id')}` "
-        "(AI auto-approval disabled; human claim required before decision)"
+    render_page_banner(
+        f"Authenticated Reviewer: {caller.get('reviewer_id')} · Human claim required before decision",
+        pill_text="HITL Governance Active",
+        pill_tone="accent",
     )
 
     col_f1, col_f2, col_f3, col_f4 = st.columns(4)
@@ -83,6 +90,16 @@ def render_reviewer_dashboard(
         return
 
     items = list(queue_data.get("items") or [])
+    unclaimed_cnt = sum(1 for it in items if not it.get("is_claimed"))
+    assigned_me_cnt = sum(1 for it in items if it.get("is_assigned_to_caller"))
+    need_ev_cnt = sum(1 for it in items if str(it.get("decision") or "").lower() == "need_evidence")
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Accessible Items", queue_data.get("total", len(items)))
+    k2.metric("Unclaimed Queue", unclaimed_cnt)
+    k3.metric("Claimed by You", assigned_me_cnt)
+    k4.metric("Awaiting / Need Evidence", need_ev_cnt)
+
     st.caption(f"Showing {len(items)} of {queue_data.get('total', len(items))} accessible review item(s).")
 
     if not items:
@@ -129,29 +146,44 @@ def render_reviewer_dashboard(
         f"**Approval Decision**\n\n{format_status_badge(detail.get('decision'))}"
     )
 
-    st.write(
-        {
-            "order_id": detail.get("order_id"),
-            "refund_amount": detail.get("refund_amount"),
-            "refund_reason": detail.get("refund_reason"),
-            "assigned_reviewer": detail.get("reviewer_id"),
-            "is_claimed": detail.get("is_claimed"),
-            "checkpoint_available": detail.get("checkpoint_available"),
-            "workflow_status": detail.get("workflow_status"),
-            "previous_comments": detail.get("comments"),
-            "can_auto_approve": detail.get("can_auto_approve", False),
-            "can_execute_refund": detail.get("can_execute_refund", False),
-        }
+    render_key_value_grid(
+        [
+            ("Order ID", detail.get("order_id")),
+            ("Refund Amount", detail.get("refund_amount")),
+            ("Assigned Reviewer", detail.get("reviewer_id")),
+            ("Claimed", detail.get("is_claimed")),
+            ("Checkpoint Available", detail.get("checkpoint_available")),
+            ("Workflow Status", detail.get("workflow_status")),
+            ("can_auto_approve", detail.get("can_auto_approve", False)),
+            ("can_execute_refund", detail.get("can_execute_refund", False)),
+            ("Refund Reason", detail.get("refund_reason")),
+            ("Previous Comments", detail.get("comments")),
+        ]
     )
 
     ctx = detail.get("review_context")
     if isinstance(ctx, dict):
         with st.expander("Structured Agent Findings & Policy Context", expanded=True):
-            f1, f2, f3, f4 = st.columns(4)
-            f1.metric("Policy Compliant", str(ctx.get("policy_compliant")))
-            f2.metric("Fraud Risk Level", str(ctx.get("fraud_risk_level") or "unknown"))
-            f3.metric("Evidence Status", str(ctx.get("evidence_status") or "unknown"))
-            f4.metric("Sentiment / Urgency", f"{ctx.get('sentiment') or 'unknown'} / {ctx.get('urgency') or 'unknown'}")
+            p1, p2, p3, p4 = st.columns(4)
+            p1.markdown(
+                f"**Policy Compliant**<br>{render_status_pill(str(ctx.get('policy_compliant')))}",
+                unsafe_allow_html=True,
+            )
+            p2.markdown(
+                f"**Fraud Risk Level**<br>{render_status_pill(str(ctx.get('fraud_risk_level') or 'unknown'))}",
+                unsafe_allow_html=True,
+            )
+            p3.markdown(
+                f"**Evidence Status**<br>{render_status_pill(str(ctx.get('evidence_status') or 'unknown'))}",
+                unsafe_allow_html=True,
+            )
+            sentiment_label = (
+                f"{ctx.get('sentiment') or 'unknown'} · {ctx.get('urgency') or 'unknown'}"
+            )
+            p4.markdown(
+                f"**Sentiment / Urgency**<br>{render_status_pill(sentiment_label)}",
+                unsafe_allow_html=True,
+            )
             if ctx.get("policy_references"):
                 st.write("**Policy References:**", ", ".join(str(p) for p in ctx["policy_references"]))
             if ctx.get("review_reasons"):
@@ -165,7 +197,7 @@ def render_reviewer_dashboard(
 
     attempts = detail.get("payment_attempts") or []
     if attempts:
-        st.write("**Payment Attempt History**")
+        st.markdown("**Payment Attempt History**")
         st.dataframe(attempts, use_container_width=True, hide_index=True)
 
     st.divider()
@@ -174,7 +206,8 @@ def render_reviewer_dashboard(
     with col_claim:
         st.subheader("1. Claim Review Item")
         if can_claim_review(detail):
-            if st.button("Claim Queued Approval", type="primary", key="rev_claim_btn"):
+            st.info("Queued approval ready to be claimed by an authorized reviewer.")
+            if st.button("Claim Queued Approval", type="primary", key="rev_claim_btn", use_container_width=True):
                 with st.spinner("Claiming approval..."):
                     try:
                         claim_res = client.claim_review(int(selected_approval_id))
@@ -203,7 +236,9 @@ def render_reviewer_dashboard(
                 confirmed = st.checkbox(
                     "Confirm final human decision (no automatic payment triggers exist in UI; workflow enforces backend authorization)"
                 )
-                submit_dec = st.form_submit_button("Submit Human Decision", type="primary")
+                submit_dec = st.form_submit_button(
+                    "Submit Human Decision", type="primary", use_container_width=True
+                )
 
             if submit_dec:
                 try:

@@ -169,3 +169,92 @@ def test_reconciliation_dashboard_validation_and_service_reentry_flows():
     )
     assert resolved["execution_mode"] == "service_reentry"
     assert resolved["reconciliation_status"] == "resolved"
+
+
+def test_render_status_pill_escapes_html_and_maps_tones():
+    from src.ui.components.common import render_status_pill
+
+    approved_html = render_status_pill("approved", prefix="Status")
+    assert 'class="vira-pill vira-pill-success"' in approved_html
+    assert "Status:" in approved_html
+
+    escalated_html = render_status_pill("escalated_to_finance")
+    assert 'class="vira-pill vira-pill-danger"' in escalated_html
+
+    awaiting_html = render_status_pill("awaiting_evidence")
+    assert 'class="vira-pill vira-pill-warning"' in awaiting_html
+
+    unknown_html = render_status_pill(None)
+    assert 'class="vira-pill vira-pill-neutral"' in unknown_html
+    assert "Unknown" in unknown_html
+
+    xss_html = render_status_pill("<script>alert(1)</script>", prefix='<img src="x">')
+    assert "<script>" not in xss_html.lower()
+    assert "<img" not in xss_html.lower()
+    assert "&lt;Script&gt;" in xss_html
+    assert "&lt;img" in xss_html
+
+
+def test_customer_progress_steps_across_all_refund_states():
+    from src.ui.pages.customer_portal import _build_customer_progress_steps
+
+    executed = _build_customer_progress_steps(
+        refund_status="executed",
+        workflow_status="payment_succeeded",
+        requires_manual_reconciliation=False,
+    )
+    assert executed == [
+        ("Request Intake", "Verified", "done"),
+        ("AI & Policy Review", "Completed", "done"),
+        ("Human Decision", "Approved", "done"),
+        ("Settlement", "Completed", "done"),
+    ]
+
+    rejected = _build_customer_progress_steps(
+        refund_status="rejected",
+        workflow_status="rejected",
+        requires_manual_reconciliation=False,
+    )
+    assert rejected[2] == ("Decision", "Rejected", "error")
+    assert rejected[3][2] == "pending"
+
+    recon = _build_customer_progress_steps(
+        refund_status="approved",
+        workflow_status="manual_reconciliation_required",
+        requires_manual_reconciliation=True,
+    )
+    assert recon[3] == ("Finance Reconciliation", "In Progress", "warn")
+
+    evidence = _build_customer_progress_steps(
+        refund_status="awaiting_evidence",
+        workflow_status="awaiting_customer_evidence",
+        requires_manual_reconciliation=False,
+    )
+    assert evidence[2] == ("Customer Evidence", "Action Needed", "warn")
+
+    approved = _build_customer_progress_steps(
+        refund_status="approved",
+        workflow_status="approved_pending_execution",
+        requires_manual_reconciliation=False,
+    )
+    assert approved[3] == ("Settlement", "Processing", "active")
+
+    pending = _build_customer_progress_steps(
+        refund_status="pending_approval",
+        workflow_status="pending_approval",
+        requires_manual_reconciliation=False,
+    )
+    assert pending[2] == ("Human Review", "In Queue", "active")
+    assert pending[3] == ("Settlement", "Pending Approval", "pending")
+
+
+def test_operations_counts_to_rows_formats_and_handles_empty():
+    from src.ui.pages.operations_dashboard import _counts_to_rows
+
+    assert _counts_to_rows(None, "Refund Status") == []
+    assert _counts_to_rows({}, "Refund Status") == []
+    rows = _counts_to_rows({"pending_approval": 4, "executed": 9}, "Refund Status")
+    assert rows == [
+        {"Refund Status": "pending_approval", "Count": 4},
+        {"Refund Status": "executed", "Count": 9},
+    ]

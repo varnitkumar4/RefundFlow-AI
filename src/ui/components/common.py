@@ -1,3 +1,6 @@
+"""Shared Stripe/Linear/Vercel-inspired SaaS dark design system and UI components."""
+
+import html
 from typing import Any
 
 import streamlit as st
@@ -32,22 +35,555 @@ _STATUS_BADGE_MAP: dict[str, tuple[str, str]] = {
     "resolved": ("🟢", "Resolved"),
 }
 
+_STATUS_TONE_MAP: dict[str, str] = {
+    "healthy": "success",
+    "approved": "success",
+    "executed": "success",
+    "completed": "success",
+    "refunded": "success",
+    "payment_succeeded": "success",
+    "resolved": "success",
+    "ok": "success",
+    "true": "success",
+    "low": "success",
+    "degraded": "warning",
+    "pending": "warning",
+    "manual_review_required": "warning",
+    "awaiting_evidence": "warning",
+    "awaiting_customer_evidence": "warning",
+    "manual_reconciliation": "warning",
+    "manual_reconciliation_required": "warning",
+    "open": "warning",
+    "medium": "warning",
+    "under_review": "accent",
+    "pending_approval": "accent",
+    "awaiting_human_approval": "accent",
+    "assigned": "accent",
+    "investigating": "accent",
+    "unhealthy": "danger",
+    "failed": "danger",
+    "rejected": "danger",
+    "escalated": "danger",
+    "escalated_to_finance": "danger",
+    "high": "danger",
+    "false": "danger",
+    "down": "danger",
+}
+
 
 def apply_dashboard_styles() -> None:
-    """Apply clean, consistent SaaS spacing and badge styling using lightweight CSS."""
+    """Apply a refined Linear/Vercel/Stripe-inspired dark SaaS theme and responsive layout."""
     st.markdown(
         """
         <style>
-        .vira-card {
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            border-radius: 10px;
-            padding: 1rem 1.25rem;
-            margin-bottom: 0.75rem;
-            background-color: rgba(250, 250, 252, 0.04);
+        :root {
+            --vira-bg: #09090b;
+            --vira-sidebar-bg: #0d0e12;
+            --vira-surface: #111217;
+            --vira-surface-elevated: #171921;
+            --vira-border: rgba(255, 255, 255, 0.08);
+            --vira-border-strong: rgba(255, 255, 255, 0.16);
+            --vira-text: #fafafa;
+            --vira-text-secondary: #a1a1aa;
+            --vira-text-muted: #71717a;
+            --vira-accent: #6366f1;
+            --vira-accent-hover: #4f46e5;
+            --vira-accent-soft: rgba(99, 102, 241, 0.14);
+            --vira-success: #10b981;
+            --vira-success-soft: rgba(16, 185, 129, 0.13);
+            --vira-warning: #f59e0b;
+            --vira-warning-soft: rgba(245, 158, 11, 0.13);
+            --vira-danger: #f43f5e;
+            --vira-danger-soft: rgba(244, 63, 94, 0.13);
+            --vira-radius: 10px;
+            --vira-transition: all 0.16s cubic-bezier(0.16, 1, 0.3, 1);
         }
-        .vira-muted {
-            color: #6b7280;
+
+        /* Base dark canvas & typography */
+        html, body, [data-testid="stAppViewContainer"], .stApp {
+            background-color: var(--vira-bg) !important;
+            color: var(--vira-text) !important;
+            font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        [data-testid="stHeader"] {
+            background-color: rgba(9, 9, 11, 0.85) !important;
+            border-bottom: 1px solid var(--vira-border);
+        }
+
+        [data-testid="stMainBlockContainer"], .block-container {
+            max-width: 1260px;
+            padding-top: 2.75rem !important;
+            padding-bottom: 2.5rem !important;
+        }
+
+        [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] {
+            gap: 0.62rem !important;
+        }
+
+        h1, h2, h3, h4 {
+            color: var(--vira-text) !important;
+            letter-spacing: -0.02em;
+            font-weight: 600 !important;
+        }
+
+        p, li, label, .stMarkdown {
+            color: var(--vira-text);
+        }
+
+        [data-testid="stCaptionContainer"], .vira-muted {
+            color: var(--vira-text-secondary) !important;
+            font-size: 0.875rem;
+        }
+
+        code {
+            font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace !important;
+            background-color: rgba(255, 255, 255, 0.06) !important;
+            color: #e4e4e7 !important;
+            border: 1px solid var(--vira-border);
+            border-radius: 5px;
+            padding: 0.1rem 0.35rem;
+            font-size: 0.83em;
+        }
+
+        /* Sidebar styling */
+        [data-testid="stSidebar"] {
+            background-color: var(--vira-sidebar-bg) !important;
+            border-right: 1px solid var(--vira-border);
+        }
+
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
+            color: var(--vira-text-secondary);
+        }
+
+        /* Dividers */
+        hr {
+            border-color: var(--vira-border) !important;
+            margin: 0.5rem 0 !important;
+        }
+
+        /* SaaS Cards & Header Blocks */
+        .vira-card {
+            background-color: var(--vira-surface);
+            border: 1px solid var(--vira-border);
+            border-radius: var(--vira-radius);
+            padding: 0.9rem 1.15rem;
+            margin-bottom: 0.65rem;
+            transition: border-color 0.15s ease;
+        }
+
+        .vira-card:hover {
+            border-color: var(--vira-border-strong);
+        }
+
+        .vira-surface-panel {
+            background-color: var(--vira-surface-elevated);
+            border: 1px solid var(--vira-border);
+            border-radius: var(--vira-radius);
+            padding: 0.85rem 1.1rem;
+            margin-bottom: 0.6rem;
+        }
+
+        .vira-page-banner {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.65rem;
+            padding: 0.75rem 1.1rem;
+            margin-bottom: 0.75rem;
+            background-color: var(--vira-surface);
+            border: 1px solid var(--vira-border);
+            border-radius: var(--vira-radius);
+        }
+
+        .vira-page-banner-sub {
+            color: var(--vira-text-secondary);
+            font-size: 0.88rem;
+            margin-top: 0.15rem;
+        }
+
+        .vira-sidebar-brand {
+            padding: 0.5rem 0.25rem 0.75rem 0.25rem;
+            margin-bottom: 0.25rem;
+        }
+
+        .vira-sidebar-title {
+            font-size: 1.08rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            color: var(--vira-text);
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
+        }
+
+        .vira-sidebar-sub {
+            font-size: 0.78rem;
+            color: var(--vira-text-muted);
+            margin-top: 0.15rem;
+        }
+
+        .vira-sidebar-card {
+            background-color: var(--vira-surface);
+            border: 1px solid var(--vira-border);
+            border-radius: 8px;
+            padding: 0.75rem 0.9rem;
+            margin: 0.4rem 0 0.75rem 0;
+        }
+
+        .vira-role-label {
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--vira-text-muted);
+            margin-bottom: 0.25rem;
+        }
+
+        /* Status Pills */
+        .vira-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.22rem 0.62rem;
+            border-radius: 9999px;
+            font-size: 0.78rem;
+            font-weight: 500;
+            border: 1px solid transparent;
+            white-space: nowrap;
+        }
+
+        .vira-pill-neutral {
+            background-color: rgba(255, 255, 255, 0.06);
+            color: var(--vira-text-secondary);
+            border-color: var(--vira-border);
+        }
+
+        .vira-pill-accent {
+            background-color: var(--vira-accent-soft);
+            color: #a5b4fc;
+            border-color: rgba(99, 102, 241, 0.35);
+        }
+
+        .vira-pill-success {
+            background-color: var(--vira-success-soft);
+            color: #6ee7b7;
+            border-color: rgba(16, 185, 129, 0.35);
+        }
+
+        .vira-pill-warning {
+            background-color: var(--vira-warning-soft);
+            color: #fcd34d;
+            border-color: rgba(245, 158, 11, 0.35);
+        }
+
+        .vira-pill-danger {
+            background-color: var(--vira-danger-soft);
+            color: #fda4af;
+            border-color: rgba(244, 63, 94, 0.35);
+        }
+
+        /* Workflow Progress Stepper */
+        .vira-stepper {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 0.65rem;
+            margin: 0.75rem 0 1rem 0;
+        }
+
+        .vira-step {
+            background-color: var(--vira-surface);
+            border: 1px solid var(--vira-border);
+            border-radius: 8px;
+            padding: 0.65rem 0.85rem;
+            transition: var(--vira-transition);
+        }
+
+        .vira-step-done {
+            border-color: rgba(16, 185, 129, 0.38);
+            background-color: rgba(16, 185, 129, 0.07);
+        }
+
+        .vira-step-active {
+            border-color: rgba(99, 102, 241, 0.5);
+            background-color: rgba(99, 102, 241, 0.1);
+        }
+
+        .vira-step-warn {
+            border-color: rgba(245, 158, 11, 0.45);
+            background-color: rgba(245, 158, 11, 0.08);
+        }
+
+        .vira-step-error {
+            border-color: rgba(244, 63, 94, 0.45);
+            background-color: rgba(244, 63, 94, 0.08);
+        }
+
+        .vira-step-idx {
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--vira-text-muted);
+        }
+
+        .vira-step-title {
+            font-size: 0.86rem;
+            font-weight: 600;
+            color: var(--vira-text);
+            margin-top: 0.12rem;
+        }
+
+        .vira-step-state {
+            font-size: 0.76rem;
+            color: var(--vira-text-secondary);
+            margin-top: 0.15rem;
+        }
+
+        /* Key-Value Metadata Grid */
+        .vira-kv-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            gap: 0.55rem 0.75rem;
+            background-color: var(--vira-surface);
+            border: 1px solid var(--vira-border);
+            border-radius: var(--vira-radius);
+            padding: 0.75rem 1rem;
+            margin: 0.45rem 0 0.7rem 0;
+        }
+
+        .vira-kv-label {
+            font-size: 0.73rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--vira-text-muted);
+            margin-bottom: 0.2rem;
+        }
+
+        .vira-kv-val {
             font-size: 0.9rem;
+            font-weight: 500;
+            color: var(--vira-text);
+            word-break: break-word;
+        }
+
+        /* Streamlit Metrics */
+        [data-testid="stMetric"] {
+            background-color: var(--vira-surface) !important;
+            border: 1px solid var(--vira-border) !important;
+            border-radius: var(--vira-radius) !important;
+            padding: 0.68rem 0.95rem !important;
+            transition: border-color 0.15s ease;
+        }
+
+        [data-testid="stMetric"]:hover {
+            border-color: var(--vira-border-strong) !important;
+        }
+
+        [data-testid="stMetricLabel"] {
+            color: var(--vira-text-secondary) !important;
+            font-size: 0.8rem !important;
+        }
+
+        [data-testid="stMetricValue"] {
+            color: var(--vira-text) !important;
+            font-weight: 600 !important;
+            letter-spacing: -0.02em;
+        }
+
+        /* Forms & Expanders */
+        [data-testid="stForm"] {
+            background-color: var(--vira-surface) !important;
+            border: 1px solid var(--vira-border) !important;
+            border-radius: var(--vira-radius) !important;
+            padding: 0.95rem 1.1rem !important;
+        }
+
+        [data-testid="stExpander"] {
+            background-color: var(--vira-surface) !important;
+            border: 1px solid var(--vira-border) !important;
+            border-radius: var(--vira-radius) !important;
+        }
+
+        /* Inputs, Textareas, Selectboxes, Number Stepper Buttons, Popovers */
+        [data-testid="stTextInput"] input,
+        [data-testid="stNumberInput"] input,
+        [data-testid="stTextArea"] textarea,
+        [data-baseweb="select"] > div {
+            background-color: #0b0c10 !important;
+            color: var(--vira-text) !important;
+            border: 1px solid var(--vira-border) !important;
+            border-radius: 8px !important;
+        }
+
+        [data-testid="stNumberInput"] button {
+            background-color: var(--vira-surface-elevated) !important;
+            color: var(--vira-text) !important;
+            border: 1px solid var(--vira-border) !important;
+        }
+
+        [data-testid="stNumberInput"] button:hover {
+            background-color: #232634 !important;
+            border-color: var(--vira-border-strong) !important;
+        }
+
+        [data-baseweb="popover"],
+        [data-baseweb="menu"],
+        [role="listbox"] {
+            background-color: var(--vira-surface) !important;
+            color: var(--vira-text) !important;
+            border: 1px solid var(--vira-border-strong) !important;
+        }
+
+        [role="option"] {
+            color: var(--vira-text) !important;
+            background-color: transparent !important;
+        }
+
+        [role="option"]:hover,
+        [role="option"][aria-selected="true"] {
+            background-color: var(--vira-surface-elevated) !important;
+        }
+
+        [data-testid="stTextInput"] input:focus,
+        [data-testid="stNumberInput"] input:focus,
+        [data-testid="stTextArea"] textarea:focus,
+        [data-baseweb="select"] > div:focus-within {
+            border-color: var(--vira-accent) !important;
+            box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22) !important;
+        }
+
+        /* High-contrast Dark Alerts & Notifications */
+        [data-testid="stAlert"],
+        [data-testid="stAlertContainer"],
+        div[role="alert"] {
+            background-color: var(--vira-surface-elevated) !important;
+            color: var(--vira-text) !important;
+            border: 1px solid var(--vira-border-strong) !important;
+            border-radius: 8px !important;
+        }
+
+        [data-testid="stAlert"] p,
+        [data-testid="stAlert"] span,
+        [data-testid="stAlertContainer"] p,
+        div[role="alert"] p {
+            color: var(--vira-text) !important;
+        }
+
+        /* Buttons (primary, primaryFormSubmit, secondary, link buttons) */
+        .stButton > button,
+        [data-testid="stFormSubmitButton"] > button,
+        [data-testid="stLinkButton"] > a {
+            border-radius: 8px !important;
+            font-weight: 500 !important;
+            transition: background-color 0.15s ease, border-color 0.15s ease !important;
+            border: 1px solid var(--vira-border-strong) !important;
+        }
+
+        button[kind="primary"],
+        button[kind="primaryFormSubmit"],
+        [data-testid="stBaseButton-primary"],
+        [data-testid="stBaseButton-primaryFormSubmit"],
+        [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"],
+        [data-testid="stLinkButton"] > a[kind="primary"] {
+            background-color: var(--vira-accent) !important;
+            border-color: var(--vira-accent) !important;
+            color: #ffffff !important;
+        }
+
+        button[kind="primary"]:hover,
+        button[kind="primaryFormSubmit"]:hover,
+        [data-testid="stBaseButton-primary"]:hover,
+        [data-testid="stBaseButton-primaryFormSubmit"]:hover,
+        [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover,
+        [data-testid="stLinkButton"] > a[kind="primary"]:hover {
+            background-color: var(--vira-accent-hover) !important;
+            border-color: var(--vira-accent-hover) !important;
+        }
+
+        button[kind="secondary"],
+        button[kind="secondaryFormSubmit"],
+        [data-testid="stBaseButton-secondary"],
+        [data-testid="stBaseButton-secondaryFormSubmit"] {
+            background-color: var(--vira-surface-elevated) !important;
+            color: var(--vira-text) !important;
+        }
+
+        button[kind="secondary"]:hover,
+        button[kind="secondaryFormSubmit"]:hover,
+        [data-testid="stBaseButton-secondary"]:hover,
+        [data-testid="stBaseButton-secondaryFormSubmit"]:hover {
+            border-color: rgba(255, 255, 255, 0.28) !important;
+            background-color: #1f222c !important;
+        }
+
+        /* Tabs */
+        [data-baseweb="tab-list"] {
+            gap: 0.35rem;
+            border-bottom: 1px solid var(--vira-border) !important;
+            padding-bottom: 0.25rem;
+        }
+
+        [data-baseweb="tab"] {
+            background-color: transparent !important;
+            color: var(--vira-text-secondary) !important;
+            border: 1px solid transparent !important;
+            border-radius: 7px !important;
+            padding: 0.45rem 0.9rem !important;
+            font-weight: 500 !important;
+            transition: background-color 0.12s ease, color 0.12s ease;
+        }
+
+        [data-baseweb="tab"]:hover {
+            color: var(--vira-text) !important;
+            background-color: rgba(255, 255, 255, 0.04) !important;
+        }
+
+        [data-baseweb="tab"][aria-selected="true"] {
+            color: var(--vira-text) !important;
+            background-color: var(--vira-surface-elevated) !important;
+            border: 1px solid var(--vira-border) !important;
+        }
+
+        /* File Uploader & DataFrames */
+        [data-testid="stFileUploader"] section {
+            background-color: #0b0c10 !important;
+            border: 1px dashed var(--vira-border-strong) !important;
+            border-radius: var(--vira-radius) !important;
+        }
+
+        [data-testid="stDataFrame"] {
+            border: 1px solid var(--vira-border);
+            border-radius: var(--vira-radius);
+            overflow: hidden;
+        }
+
+        /* Responsive breakpoints (tablet & mobile) */
+        @media (max-width: 1024px) {
+            [data-testid="stMainBlockContainer"], .block-container {
+                padding-left: 1.25rem !important;
+                padding-right: 1.25rem !important;
+            }
+            .vira-stepper {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        @media (max-width: 768px) {
+            [data-testid="stMainBlockContainer"], .block-container {
+                padding-top: 1.25rem !important;
+                padding-left: 0.85rem !important;
+                padding-right: 0.85rem !important;
+            }
+            .vira-stepper {
+                grid-template-columns: 1fr;
+            }
+            .vira-page-banner {
+                padding: 0.85rem 1rem;
+            }
+            [data-testid="stForm"] {
+                padding: 1rem !important;
+            }
         }
         </style>
         """,
@@ -61,6 +597,75 @@ def format_status_badge(status_value: str | None) -> str:
     key = status_value.strip().lower()
     icon, label = _STATUS_BADGE_MAP.get(key, ("⚪", status_value.replace("_", " ").title()))
     return f"{icon} {label}"
+
+
+def render_status_pill(status_value: str | None, *, prefix: str | None = None) -> str:
+    """Return escaped HTML for a refined SaaS pill badge."""
+    raw = (status_value or "unknown").strip()
+    key = raw.lower()
+    tone = _STATUS_TONE_MAP.get(key, "neutral")
+    badge_text = format_status_badge(status_value)
+    label_html = (
+        f"{html.escape(prefix)}: {html.escape(badge_text)}"
+        if prefix
+        else html.escape(badge_text)
+    )
+    return f'<span class="vira-pill vira-pill-{tone}">{label_html}</span>'
+
+
+def render_page_banner(subtitle: str, *, pill_text: str | None = None, pill_tone: str = "accent") -> None:
+    """Render a clean SaaS subheader banner with an optional right-aligned status pill."""
+    pill_html = (
+        f'<span class="vira-pill vira-pill-{html.escape(pill_tone)}">{html.escape(pill_text)}</span>'
+        if pill_text
+        else ""
+    )
+    st.markdown(
+        f"""
+        <div class="vira-page-banner">
+            <div>
+                <div class="vira-page-banner-sub">{html.escape(subtitle)}</div>
+            </div>
+            <div>{pill_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_key_value_grid(items: list[tuple[str, Any]]) -> None:
+    """Render structured key-value metadata inside a responsive SaaS card grid."""
+    cells: list[str] = []
+    for label, val in items:
+        display = "—" if val is None or val == "" else str(val)
+        cells.append(
+            f'<div><div class="vira-kv-label">{html.escape(label)}</div>'
+            f'<div class="vira-kv-val">{html.escape(display)}</div></div>'
+        )
+    st.markdown(
+        f'<div class="vira-kv-grid">{"".join(cells)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_step_progress(steps: list[tuple[str, str, str]]) -> None:
+    """Render a 4-stage horizontal workflow progress indicator.
+
+    Each item is ``(step_title, status_caption, visual_state)`` where ``visual_state``
+    is one of ``done``, ``active``, ``warn``, ``error``, ``pending``.
+    """
+    allowed = {"done", "active", "warn", "error", "pending"}
+    cards: list[str] = []
+    for idx, (title, caption, vstate) in enumerate(steps, start=1):
+        cls = f"vira-step vira-step-{vstate}" if vstate in allowed else "vira-step"
+        cards.append(
+            f'<div class="{cls}">'
+            f'<div class="vira-step-idx">Step {idx}</div>'
+            f'<div class="vira-step-title">{html.escape(title)}</div>'
+            f'<div class="vira-step-state">{html.escape(caption)}</div>'
+            f"</div>"
+        )
+    st.markdown(f'<div class="vira-stepper">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def render_api_error(exc: ViraAPIError) -> None:

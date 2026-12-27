@@ -3,7 +3,12 @@ from typing import Any
 import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
-from src.ui.components.common import format_status_badge, render_api_error
+from src.ui.components import (
+    format_status_badge,
+    render_api_error,
+    render_key_value_grid,
+    render_page_banner,
+)
 
 _CLOSED_RECONCILIATION_STATUSES = frozenset({"resolved", "rejected"})
 _ALLOWED_OUTCOMES = ("payment_succeeded", "payment_failed", "unknown")
@@ -83,9 +88,10 @@ def render_reconciliation_dashboard(
 ) -> None:
     """Render the Finance & Reconciliation Dashboard backed strictly by reconciliation APIs."""
     st.header("Finance & Reconciliation Dashboard")
-    st.caption(
-        f"Authenticated Finance Reviewer: `{caller.get('reviewer_id')}` "
-        "(Reconciliation never creates PaymentAttempts or triggers automatic retries)"
+    render_page_banner(
+        f"Authenticated Finance Reviewer: {caller.get('reviewer_id')} · Zero automatic payout retries",
+        pill_text="Manual Settlement Controls",
+        pill_tone="warning",
     )
 
     col_f1, col_f2, col_f3, col_f4 = st.columns(4)
@@ -123,6 +129,24 @@ def render_reconciliation_dashboard(
         return
 
     items = list(cases_data.get("items") or [])
+    open_esc = sum(
+        1 for c in items if str(c.get("reconciliation_status") or "").lower() in {"open", "escalated"}
+    )
+    active_inv = sum(
+        1
+        for c in items
+        if str(c.get("reconciliation_status") or "").lower() in {"assigned", "investigating"}
+    )
+    closed_cnt = sum(
+        1 for c in items if str(c.get("reconciliation_status") or "").lower() in _CLOSED_RECONCILIATION_STATUSES
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Accessible Cases", cases_data.get("total", len(items)))
+    k2.metric("Open / Escalated", open_esc)
+    k3.metric("Assigned / Investigating", active_inv)
+    k4.metric("Closed Cases", closed_cnt)
+
     st.caption(f"Showing {len(items)} of {cases_data.get('total', len(items))} reconciliation case(s).")
 
     if not items:
@@ -146,6 +170,7 @@ def render_reconciliation_dashboard(
         ],
         use_container_width=True,
         hide_index=True,
+        height=min(140, 40 + 35 * len(items)),
     )
 
     case_ids = [int(c["case_id"]) for c in items]
@@ -177,47 +202,68 @@ def render_reconciliation_dashboard(
 
     if (
         str(case_obj.get("verified_outcome") or "unknown").lower() == "unknown"
-        or str(case_obj.get("reason") or "") in {"UNKNOWN_PAYMENT_OUTCOME", "GATEWAY_TIMEOUT", "AMBIGUOUS_GATEWAY_RESPONSE"}
+        or str(case_obj.get("reason") or "")
+        in {"UNKNOWN_PAYMENT_OUTCOME", "GATEWAY_TIMEOUT", "AMBIGUOUS_GATEWAY_RESPONSE"}
     ) and not closed:
         st.warning(
             "Unknown / ambiguous gateway outcome: do **not** treat unknown outcomes as definite failures or reject without verified settlement proof."
         )
 
-    st.write(
-        {
-            "refund_id": case_obj.get("refund_id"),
-            "order_id": case_obj.get("order_id"),
-            "customer_id": case_obj.get("customer_id"),
-            "reason": case_obj.get("reason"),
-            "assigned_reviewer_id": case_obj.get("assigned_reviewer_id"),
-            "gateway_reference": case_obj.get("gateway_reference"),
-            "resolution_decision": case_obj.get("resolution_decision"),
-            "resolved_by": case_obj.get("resolved_by"),
-            "checkpoint_available": case_obj.get("checkpoint_available"),
-            "interrupted": case_obj.get("interrupted"),
-            "workflow_status": case_obj.get("workflow_status"),
-        }
+    render_key_value_grid(
+        [
+            ("Refund ID", case_obj.get("refund_id")),
+            ("Order ID", case_obj.get("order_id")),
+            ("Customer ID", case_obj.get("customer_id")),
+            ("Reason", case_obj.get("reason")),
+            ("Assigned Reviewer", case_obj.get("assigned_reviewer_id")),
+            ("Gateway Reference", case_obj.get("gateway_reference")),
+            ("Resolution Decision", case_obj.get("resolution_decision")),
+            ("Resolved By", case_obj.get("resolved_by")),
+            ("Checkpoint Available", case_obj.get("checkpoint_available")),
+            ("Interrupted", case_obj.get("interrupted")),
+            ("Workflow Status", case_obj.get("workflow_status")),
+        ]
     )
 
-    if case_obj.get("investigation_notes"):
+    notes_val = case_obj.get("investigation_notes")
+    attempts = case_obj.get("payment_attempts") or []
+    if notes_val and attempts:
+        col_notes, col_attempts = st.columns([1, 2])
+        with col_notes:
+            st.text_area(
+                "Recorded Investigation Notes",
+                value=str(notes_val),
+                disabled=True,
+                height=105,
+            )
+        with col_attempts:
+            st.markdown("**Payment Attempt History**")
+            st.dataframe(
+                attempts,
+                use_container_width=True,
+                hide_index=True,
+                height=min(135, 40 + 35 * len(attempts)),
+            )
+    elif notes_val:
         st.text_area(
             "Recorded Investigation Notes",
-            value=str(case_obj["investigation_notes"]),
+            value=str(notes_val),
             disabled=True,
-            height=120,
+            height=90,
         )
-
-    attempts = case_obj.get("payment_attempts") or []
-    if attempts:
-        st.write("**Payment Attempt History**")
-        st.dataframe(attempts, use_container_width=True, hide_index=True)
+    elif attempts:
+        st.markdown("**Payment Attempt History**")
+        st.dataframe(
+            attempts,
+            use_container_width=True,
+            hide_index=True,
+            height=min(135, 40 + 35 * len(attempts)),
+        )
 
     audits = detail.get("audit_events") or []
     if audits:
         with st.expander("Refund & Reconciliation Audit History", expanded=False):
             st.dataframe(audits, use_container_width=True, hide_index=True)
-
-    st.divider()
     if closed:
         st.info(
             f"Case `{selected_case_id}` is closed (`{case_obj.get('reconciliation_status')}`) "
@@ -236,7 +282,7 @@ def render_reconciliation_dashboard(
     )
 
     with t_assign:
-        if st.button("Assign Case to Me", key="fin_assign_btn"):
+        if st.button("Assign Case to Me", key="fin_assign_btn", type="primary"):
             with st.spinner("Assigning reconciliation case..."):
                 try:
                     res = client.assign_reconciliation_case(int(selected_case_id))
@@ -250,7 +296,7 @@ def render_reconciliation_dashboard(
 
         with st.form("fin_note_form"):
             note_text = st.text_area("Add Investigation Note", max_chars=1000)
-            submit_note = st.form_submit_button("Append Note")
+            submit_note = st.form_submit_button("Append Note", type="primary")
         if submit_note:
             try:
                 clean_note = validate_reconciliation_note(note_text)
@@ -272,7 +318,7 @@ def render_reconciliation_dashboard(
             verified_outcome = st.selectbox("Verified Gateway Outcome", options=list(_ALLOWED_OUTCOMES))
             gw_ref = st.text_input("Gateway Reference (required for payment_succeeded)", max_chars=128)
             ver_note = st.text_area("Verification Note (Optional)", max_chars=1000)
-            submit_ver = st.form_submit_button("Record Verified Outcome")
+            submit_ver = st.form_submit_button("Record Verified Outcome", type="primary")
         if submit_ver:
             try:
                 payload = validate_reconciliation_verification(
@@ -296,7 +342,7 @@ def render_reconciliation_dashboard(
     with t_esc:
         with st.form("fin_escalate_form"):
             esc_reason = st.text_area("Escalation Reason", max_chars=500)
-            submit_esc = st.form_submit_button("Escalate to Finance")
+            submit_esc = st.form_submit_button("Escalate to Finance", type="primary")
         if submit_esc:
             try:
                 clean_esc = validate_reconciliation_escalation(esc_reason)
@@ -316,10 +362,6 @@ def render_reconciliation_dashboard(
                     st.rerun()
 
     with t_res:
-        st.warning(
-            "Resolution transitions are final for `payment_succeeded` and `reject_reconciliation`. "
-            "No automatic payment execution or retry occurs from reconciliation."
-        )
         with st.form("fin_resolve_form"):
             res_decision = st.selectbox("Resolution Decision", options=list(_ALLOWED_RESOLUTIONS))
             res_gw_ref = st.text_input(
@@ -332,6 +374,10 @@ def render_reconciliation_dashboard(
                 "I confirm this reconciliation resolution is backed by verified evidence"
             )
             submit_res = st.form_submit_button("Submit Resolution", type="primary")
+        st.warning(
+            "Resolution transitions are final for `payment_succeeded` and `reject_reconciliation`. "
+            "No automatic payment execution or retry occurs from reconciliation."
+        )
         if submit_res:
             try:
                 payload = validate_reconciliation_resolution(

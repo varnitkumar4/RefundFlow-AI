@@ -5,7 +5,17 @@ from typing import Any
 import streamlit as st
 
 from src.ui.api_client import ViraAPIClient, ViraAPIError
-from src.ui.components import render_api_error
+from src.ui.components import (
+    render_api_error,
+    render_key_value_grid,
+    render_page_banner,
+)
+
+
+def _counts_to_rows(counts: dict[str, Any] | None, label: str) -> list[dict[str, Any]]:
+    if not counts:
+        return []
+    return [{label: k, "Count": v} for k, v in counts.items()]
 
 
 def render_operations_dashboard(
@@ -19,13 +29,13 @@ def render_operations_dashboard(
         return
 
     st.title("Operations & Observability Dashboard")
-    st.caption(
-        f"Aggregate operational telemetry only (zero customer PII) | Operator: `{caller.get('caller_id')}`"
+    render_page_banner(
+        f"Aggregate operational telemetry only (zero customer PII) · Operator: {caller.get('caller_id')}",
+        pill_text="Admin Telemetry",
+        pill_tone="accent",
     )
 
-    if st.button("Refresh Operational Telemetry"):
-        st.rerun()
-
+    col_top_a, col_top_b = st.columns([3, 1])
     try:
         summary = client.get_ops_summary()
     except ViraAPIError as exc:
@@ -34,7 +44,11 @@ def render_operations_dashboard(
 
     env = summary.get("environment", "unknown")
     auth_mode = summary.get("auth_mode", "unknown")
-    st.info(f"Environment: `{env}` | Auth Mode: `{auth_mode}`")
+    with col_top_a:
+        st.info(f"Environment: `{env}` | Auth Mode: `{auth_mode}`")
+    with col_top_b:
+        if st.button("Refresh Operational Telemetry", use_container_width=True):
+            st.rerun()
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Refunds", int(summary.get("total_refunds") or 0))
@@ -59,21 +73,40 @@ def render_operations_dashboard(
 
     pool_stats = summary.get("pool_stats") or {}
     if pool_stats:
-        st.json(pool_stats)
+        render_key_value_grid([(str(k), v) for k, v in pool_stats.items()])
 
     st.divider()
     st.subheader("Aggregate Domain Counts")
     c_a, c_b = st.columns(2)
     with c_a:
         st.markdown("**Refund Statuses**")
-        st.json(summary.get("refund_status_counts") or {})
+        refund_rows = _counts_to_rows(summary.get("refund_status_counts"), "Refund Status")
+        if refund_rows:
+            st.dataframe(refund_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No refund status aggregates recorded.")
+
         st.markdown("**Payment Attempt Outcomes**")
-        st.json(summary.get("payment_attempt_counts") or {})
+        attempt_rows = _counts_to_rows(summary.get("payment_attempt_counts"), "Attempt Outcome")
+        if attempt_rows:
+            st.dataframe(attempt_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No payment attempt aggregates recorded.")
+
     with c_b:
         st.markdown("**Reconciliation Case Statuses**")
-        st.json(summary.get("reconciliation_status_counts") or {})
+        recon_rows = _counts_to_rows(summary.get("reconciliation_status_counts"), "Case Status")
+        if recon_rows:
+            st.dataframe(recon_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No reconciliation case aggregates recorded.")
+
         st.markdown("**Notification Delivery Statuses**")
-        st.json(summary.get("notification_status_counts") or {})
+        notif_rows = _counts_to_rows(summary.get("notification_status_counts"), "Delivery Status")
+        if notif_rows:
+            st.dataframe(notif_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No notification aggregates recorded.")
 
     st.divider()
     st.subheader("AI Agent Execution Reliability")
@@ -90,7 +123,7 @@ def render_operations_dashboard(
     else:
         st.caption("No active operational alerts.")
 
-    if st.button("Retry Pending / Failed Alert Deliveries"):
+    if st.button("Retry Pending / Failed Alert Deliveries", type="primary"):
         try:
             rec = client.recover_ops_alerts(limit=25)
         except ViraAPIError as exc:
@@ -124,7 +157,7 @@ def render_operations_dashboard(
                 step=50,
             )
         )
-        run_cleanup = st.form_submit_button("Prune Expired Rate-Limit Rows")
+        run_cleanup = st.form_submit_button("Prune Expired Rate-Limit Rows", type="primary")
 
     if run_cleanup:
         try:
