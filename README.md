@@ -120,7 +120,7 @@ The image files below reflect an **earlier pre-redesign UI** (for example, [docs
 
 ### Customer portal
 
-![VIRA AI Customer Portal](docs/images/customer-portal.png)
+![VIRA AI Customer Portal](docs/images/customer-portal.jpg)
 
 ### Human reviewer dashboard
 
